@@ -231,7 +231,10 @@ func (s *Store) updateLabels(hash string, change func(map[string]string) bool) e
 		if err := checkLabels(m); err != nil {
 			return err
 		}
-		return putLabels(tx, hash, m)
+		if err := putLabels(tx, hash, m); err != nil {
+			return err
+		}
+		return logChange(tx, opLabels, hash)
 	})
 }
 

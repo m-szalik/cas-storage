@@ -18,7 +18,7 @@ const testKey = "test-key-0123456789"
 // testAuth grants testKey perms (all when none given) on s as namespace "test".
 func testAuth(s *Store, perms ...Permission) *Auth {
 	if len(perms) == 0 {
-		perms = []Permission{PermRead, PermCreate, PermDelete, PermLabel}
+		perms = []Permission{PermRead, PermCreate, PermDelete, PermLabel, PermBackup}
 	}
 	a := &access{sum: sha256.Sum256([]byte(testKey)), namespace: "test", store: s, perms: map[Permission]bool{}}
 	for _, p := range perms {

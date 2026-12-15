@@ -29,6 +29,7 @@ before; every route works on the key's namespace only.
 | `PUT` | `/objects/{hash}/labels/{key}` | `LABEL` | sets the label; the body is the value (raw text); `204`; `404` if absent |
 | `DELETE` | `/objects/{hash}/labels/{key}` | `LABEL` | removes the label; `204` (also when it was not set); `404` if absent |
 | `GET` | `/objects?label=k=v&label=k2` | `READ` | `200 {"hashes":[...]}`, sorted: objects carrying every given label (`label=k` matches any value); at least one `label` required |
+| `GET` | `/backup?since=<token>&blobs=false` | `BACKUP` | tar stream of the namespace: full, or incremental since the token of an earlier backup (see [Backup](#backup)); `X-Backup-Token` is the next `since`; `410` for a token too old |
 | `GET` | `/healthz` | none | liveness |
 
 Labels: key `^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$` (may contain `/`), value
@@ -90,6 +91,29 @@ Then, still before listening, the objects small enough to be kept inline move
 into the database (also after `inline_max_size` grows; nothing moves back out
 when it shrinks).
 
+### Backup
+
+`GET /backup` streams a tar archive of the key's namespace:
+
+1. `manifest.json`: format, namespace, kind (`full` or `incremental`), `since`,
+   `token`, creation time, `blobs`.
+2. `objects/<hash>`: each object's content (uncompressed).
+3. `labels/<hash>.json`: each object's labels (`{}` in an incremental backup
+   when all were removed).
+4. `deleted.txt` (incremental only): the hashes deleted since `since`.
+
+A full backup holds every object; an incremental one (`?since=<token>`) what
+was put, relabelled or deleted since the backup with that token. It reads the
+change log, a bucket of `store.db` written in the same transaction as each
+change and kept for 90 days (trimmed at start and daily); an older token, or
+one of another database, gets `410`: take a full backup. `blobs=false` leaves
+out the content of objects stored as files. The client keeps the tokens.
+
+`cascli restore` applies backups through the ordinary API, into any
+namespace: a full one, then its incrementals in order (it refuses an
+incremental backup that does not follow the previous one). Restored objects
+get the time of the restore as their last-put time.
+
 ### Compression
 
 With `STORAGE_COMPRESS=true`, text objects (plain text, HTML, XML, JSON;
@@ -131,7 +155,7 @@ keys:
 1. Namespace names match `^[a-z0-9][a-z0-9_-]{0,62}$`; two namespaces may not
    share a path.
 2. Keys are unique, at least 16 characters, name an existing namespace and at
-   least one of `READ`, `CREATE`, `DELETE`, `LABEL`.
+   least one of `READ`, `CREATE`, `DELETE`, `LABEL`, `BACKUP`.
 3. A malformed or invalid file stops the start. A missing file, or one with no
    keys, is logged as a warning and every request gets `401`.
 4. Keys are never logged; the request log names the namespace.
@@ -162,6 +186,9 @@ err = c.SetLabel(ctx, hash, "kind", "pdf")
 labels, err := c.Labels(ctx, hash)        // map[kind:pdf]
 err = c.DeleteLabel(ctx, hash, "kind")
 hashes, err := c.FindByLabels(ctx, map[string]string{"kind": "pdf", "source": ""}) // "" = any value
+
+tar, token, err := c.Backup(ctx, "", true)  // full; pass token as since for the next, incremental one
+res, err := c.Restore(ctx, tar, "")         // previous token, or "" (refuses a broken chain)
 ```
 
 ## CLI
@@ -183,6 +210,10 @@ cascli label set "$hash" lang=en src=ted
 cascli label delete "$hash" src
 cascli find kind=pdf year                 # hashes; a bare key matches any value
 cascli delete "$hash" --unused-before 24h # or an RFC 3339 time
+
+token=$(cascli backup -o full.tar)                         # prints the token
+token=$(cascli backup --since "$token" -o inc-1.tar)       # incremental
+cascli restore full.tar inc-1.tar                          # into the key's namespace
 ```
 
 Errors exit with 2 (and `exists` with 1 for an absent object).

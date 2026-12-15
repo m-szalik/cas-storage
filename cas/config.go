@@ -23,6 +23,7 @@ const (
 	PermCreate Permission = "CREATE" // POST objects
 	PermDelete Permission = "DELETE" // DELETE objects
 	PermLabel  Permission = "LABEL"  // set and delete labels
+	PermBackup Permission = "BACKUP" // read full and incremental backups
 )
 
 const minKeyLen = 16
@@ -156,7 +157,7 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 		a := &access{sum: sha256.Sum256([]byte(k.Key)), namespace: k.Namespace, perms: map[Permission]bool{}}
 		for _, p := range k.Permissions {
 			switch p {
-			case PermRead, PermCreate, PermDelete, PermLabel:
+			case PermRead, PermCreate, PermDelete, PermLabel, PermBackup:
 				a.perms[p] = true
 			default:
 				return nil, fmt.Errorf("key #%d: unknown permission %q", i+1, p)

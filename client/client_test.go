@@ -19,7 +19,7 @@ const testKey = "client-key-0123456789"
 func newServer(t *testing.T, perms ...cas.Permission) *httptest.Server {
 	t.Helper()
 	if len(perms) == 0 {
-		perms = []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermDelete, cas.PermLabel}
+		perms = []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermDelete, cas.PermLabel, cas.PermBackup}
 	}
 	auth, err := cas.Config{
 		Namespaces: map[string]cas.NamespaceConfig{"test": {}},
@@ -137,5 +137,62 @@ func TestAPIKey(t *testing.T) {
 	}
 	if ok, err := New(srv.URL, WithAPIKey(testKey)).HeadObject(ctx, strings.Repeat("0", 64)); err != nil || ok {
 		t.Fatalf("HeadObject = %v, %v", ok, err)
+	}
+}
+
+func TestBackupAndRestore(t *testing.T) {
+	ctx := context.Background()
+	src := New(newServer(t).URL, WithAPIKey(testKey))
+	dst := New(newServer(t).URL, WithAPIKey(testKey))
+
+	a, _ := src.PutObject(ctx, []byte("object a"))
+	b, _ := src.PutObject(ctx, []byte("object b"))
+	_ = src.SetLabel(ctx, a, "kind", "a")
+	_ = src.SetLabel(ctx, b, "kind", "b")
+
+	full, token, err := src.Backup(ctx, "", true)
+	if err != nil || token == "" {
+		t.Fatalf("full backup: %q, %v", token, err)
+	}
+	fullData, _ := io.ReadAll(full)
+	_ = full.Close()
+
+	c, _ := src.PutObject(ctx, []byte("object c"))
+	_ = src.DeleteLabel(ctx, a, "kind")
+	_ = src.SetLabel(ctx, a, "new", "1")
+	if _, deleted, err := src.DeleteObject(ctx, b, time.Now().Add(time.Hour)); err != nil || !deleted {
+		t.Fatalf("delete b: %v, %v", deleted, err)
+	}
+	inc, token2, err := src.Backup(ctx, token, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	incData, _ := io.ReadAll(inc)
+	_ = inc.Close()
+
+	// An incremental backup that does not follow the previous one is refused.
+	if _, err := dst.Restore(ctx, bytes.NewReader(incData), "other-0"); err == nil {
+		t.Fatal("broken chain restored")
+	}
+	res, err := dst.Restore(ctx, bytes.NewReader(fullData), "")
+	if err != nil || res.Objects != 2 || res.Labels != 2 || res.Manifest.Token != token {
+		t.Fatalf("restore full = %+v, %v", res, err)
+	}
+	res, err = dst.Restore(ctx, bytes.NewReader(incData), token)
+	if err != nil || res.Objects != 1 || res.Deleted != 1 || res.Manifest.Token != token2 {
+		t.Fatalf("restore incremental = %+v, %v", res, err)
+	}
+	if ok, _ := dst.HeadObject(ctx, b); ok {
+		t.Fatal("deleted object restored")
+	}
+	if got, _ := dst.GetObject(ctx, c); string(got) != "object c" {
+		t.Fatalf("object c = %q", got)
+	}
+	if m, _ := dst.Labels(ctx, a); len(m) != 1 || m["new"] != "1" {
+		t.Fatalf("labels of a = %v", m)
+	}
+
+	if _, _, err := src.Backup(ctx, "0123456789abcdef-0", true); err != ErrBackupExpired {
+		t.Fatalf("foreign token = %v", err)
 	}
 }

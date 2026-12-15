@@ -175,7 +175,13 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 			return "", 0, false, err
 		}
 		rec := record{loc: locInline, gzip: gz, size: size, stored: int64(len(data)), mtime: now}
-		if err := s.db.Batch(func(tx *bolt.Tx) error { return putInline(tx, hash, rec, data) }); err != nil {
+		err = s.db.Batch(func(tx *bolt.Tx) error {
+			if err := putInline(tx, hash, rec, data); err != nil {
+				return err
+			}
+			return logChange(tx, opPut, hash)
+		})
+		if err != nil {
 			return "", 0, false, fmt.Errorf("cas: catalog: %w", err)
 		}
 		return hash, size, false, nil
@@ -193,7 +199,13 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 	if err := s.blobs.Import(src, b, now); err != nil {
 		return "", 0, false, err
 	}
-	if err := s.db.Batch(func(tx *bolt.Tx) error { return putRecord(tx, hash, rec) }); err != nil {
+	err = s.db.Batch(func(tx *bolt.Tx) error {
+		if err := putRecord(tx, hash, rec); err != nil {
+			return err
+		}
+		return logChange(tx, opPut, hash)
+	})
+	if err != nil {
 		s.dirty.Store(true)
 		return "", 0, false, fmt.Errorf("cas: catalog: %w", err)
 	}
@@ -304,7 +316,10 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 		if err := tx.Bucket(blobsBucket).Delete(hashKey(hash)); err != nil {
 			return err
 		}
-		return tx.Bucket(objectsBucket).Delete(hashKey(hash))
+		if err := tx.Bucket(objectsBucket).Delete(hashKey(hash)); err != nil {
+			return err
+		}
+		return logChange(tx, opDelete, hash)
 	})
 	if err != nil {
 		return 0, false, err

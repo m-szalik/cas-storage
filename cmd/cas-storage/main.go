@@ -76,6 +76,25 @@ func main() {
 		}()
 	}
 
+	// Change-log entries older than the retention go at start and daily;
+	// incremental backups from older tokens are refused then.
+	go func() {
+		for {
+			for name, store := range auth.Namespaces {
+				if n, err := store.TrimLog(time.Now().Add(-cas.LogRetention)); err != nil {
+					log.Error("trim change log", "namespace", name, "err", err)
+				} else if n > 0 {
+					log.Info("change log trimmed", "namespace", name, "entries", n)
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(24 * time.Hour):
+			}
+		}
+	}()
+
 	if compress {
 		for name, store := range auth.Namespaces {
 			nsLog := log.With("namespace", name)

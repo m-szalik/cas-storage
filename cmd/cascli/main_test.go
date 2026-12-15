@@ -21,7 +21,7 @@ func testServer(t *testing.T) string {
 	auth, err := cas.Config{
 		Namespaces: map[string]cas.NamespaceConfig{"t": {}},
 		Keys: []cas.KeyConfig{{Key: testKey, Namespace: "t",
-			Permissions: []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermDelete, cas.PermLabel}}},
+			Permissions: []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermDelete, cas.PermLabel, cas.PermBackup}}},
 	}.Open(t.TempDir(), false)
 	if err != nil {
 		t.Fatal(err)
@@ -104,6 +104,40 @@ func TestCLI(t *testing.T) {
 	}
 	if got := mustRun(t, url, "", "delete", hash, "--unused-before", future); got != "absent 0 bytes\n" {
 		t.Fatalf("delete again = %q", got)
+	}
+}
+
+func TestCLIBackupRestore(t *testing.T) {
+	src, dst := testServer(t), testServer(t)
+	dir := t.TempDir()
+	hash := strings.TrimSpace(mustRun(t, src, "kept", "put", "-", "-l", "kind=txt"))
+	gone := strings.TrimSpace(mustRun(t, src, "gone", "put", "-"))
+	full := filepath.Join(dir, "full.tar")
+	token := strings.TrimSpace(mustRun(t, src, "", "backup", "-o", full))
+	if token == "" {
+		t.Fatal("no token printed")
+	}
+	mustRun(t, src, "", "delete", gone, "--unused-before", time.Now().Add(time.Minute).UTC().Format(time.RFC3339))
+	inc := filepath.Join(dir, "inc.tar")
+	mustRun(t, src, "", "backup", "--since", token, "-o", inc)
+
+	out := mustRun(t, dst, "", "restore", full, inc)
+	if !strings.Contains(out, "full backup of t: 2 objects, 1 label sets, 0 deleted") ||
+		!strings.Contains(out, "incremental backup of t: 0 objects, 0 label sets, 1 deleted") {
+		t.Fatalf("restore printed %q", out)
+	}
+	if got := mustRun(t, dst, "", "labels", hash); got != "kind=txt\n" {
+		t.Fatalf("labels = %q", got)
+	}
+	if _, err := run(t, dst, "", "exists", gone); !errors.Is(err, errAbsent) {
+		t.Fatalf("deleted object restored: %v", err)
+	}
+	// Two incrementals in a row that do not follow each other are refused.
+	if _, err := run(t, dst, "", "restore", inc, inc); err == nil {
+		t.Fatal("broken chain restored")
+	}
+	if _, err := os.Stat(full + ".part"); !os.IsNotExist(err) {
+		t.Fatal("temp file left")
 	}
 }
 

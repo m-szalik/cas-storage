@@ -26,6 +26,7 @@ import (
 //	bucket "blobs":   <32-byte hash> -> stored bytes of an inline object
 //	bucket "meta":    "catalog" -> format version, once the catalog is complete
 //	                  "clean"   -> present while the store is closed cleanly
+//	bucket "log":     the change log (see changelog.go)
 
 const (
 	dbFile         = "store.db"
@@ -155,6 +156,9 @@ func (s *Store) openDB(root string) error {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
+		}
+		if err := initLog(tx); err != nil {
+			return err
 		}
 		meta := tx.Bucket(metaBucket)
 		s.wasClean = meta.Get(metaClean) != nil

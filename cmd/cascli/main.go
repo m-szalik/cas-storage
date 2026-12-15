@@ -252,7 +252,90 @@ func newRootCmd(baseURL, apiKey string, in io.Reader, out io.Writer) *cobra.Comm
 		},
 	}
 
-	root.AddCommand(put, get, exists, del, labels, label, find)
+	var since, backupOut string
+	var noBlobs bool
+	backup := &cobra.Command{
+		Use:   "backup",
+		Short: "Write a full or incremental backup (tar) of the key's namespace",
+		Long: "Write a backup of the key's namespace as a tar archive: full, or with --since\n" +
+			"incremental since the token of an earlier backup. The token of this backup is\n" +
+			"printed on stdout when writing to a file (-o), on stderr otherwise. Needs BACKUP.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			body, token, err := cl().Backup(cmd.Context(), since, !noBlobs)
+			if err != nil {
+				return err
+			}
+			defer goutils.CloseQuietly(body)
+			if backupOut == "" || backupOut == "-" {
+				if _, err := io.Copy(cmd.OutOrStdout(), body); err != nil {
+					return err
+				}
+				_, err = fmt.Fprintln(cmd.ErrOrStderr(), "token:", token)
+				return err
+			}
+			// Written aside and renamed: a cut backup never looks complete.
+			tmp := backupOut + ".part"
+			f, err := os.Create(tmp)
+			if err != nil {
+				return err
+			}
+			if _, err := io.Copy(f, body); err != nil {
+				_ = f.Close()
+				_ = os.Remove(tmp)
+				return err
+			}
+			if err := f.Close(); err != nil {
+				_ = os.Remove(tmp)
+				return err
+			}
+			if err := os.Rename(tmp, backupOut); err != nil {
+				return err
+			}
+			_, err = fmt.Fprintln(cmd.OutOrStdout(), token)
+			return err
+		},
+	}
+	backup.Flags().StringVar(&since, "since", "", "token of an earlier backup (incremental backup)")
+	backup.Flags().BoolVar(&noBlobs, "no-blobs", false, "leave out objects stored as files on the server")
+	backup.Flags().StringVarP(&backupOut, "output", "o", "", "write to this file instead of stdout")
+
+	restore := &cobra.Command{
+		Use:   "restore <file|->...",
+		Short: "Apply backups to the key's namespace: a full one, then its incrementals in order",
+		Long: "Apply backups to the key's namespace through the API: a full one, then its\n" +
+			"incrementals in order (each must continue the previous one). Needs CREATE and\n" +
+			"LABEL, and DELETE (on a server allowing deletes) for backups listing deletions.",
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			c := cl()
+			prev := ""
+			for _, name := range args {
+				r := cmd.InOrStdin()
+				if name != "-" {
+					f, err := os.Open(name)
+					if err != nil {
+						return err
+					}
+					defer goutils.CloseQuietly(f)
+					r = f
+				}
+				res, err := c.Restore(cmd.Context(), r, prev)
+				if err != nil {
+					return fmt.Errorf("%s: %w", name, err)
+				}
+				m := res.Manifest
+				prev = m.Token
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s backup of %s: %d objects, %d label sets, %d deleted\n",
+					name, m.Kind, m.Namespace, res.Objects, res.Labels, res.Deleted); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+
+	root.AddCommand(put, get, exists, del, labels, label, find, backup, restore)
 	return root
 }
 

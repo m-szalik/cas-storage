@@ -56,6 +56,10 @@ func storeOf(r *http.Request) *Store { return accessOf(r).store }
 //	PUT    /objects/{hash}/labels/{key} body = value, 204                  LABEL
 //	DELETE /objects/{hash}/labels/{key} 204 (idempotent)                   LABEL
 //	GET    /objects?label=k=v&label=k2  {hashes:[...]}, all must match     READ
+//	GET    /backup?since=<token>&blobs=false                                 BACKUP
+//	                        tar stream: full, or incremental since a token;
+//	                        X-Backup-Token answers the next since; 410 when
+//	                        the token is too old (take a full backup)
 //	GET    /healthz         liveness, no key
 func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 	mux := http.NewServeMux()
@@ -205,6 +209,32 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 			hashes = []string{}
 		}
 		writeJSON(w, FindResult{Hashes: hashes})
+	})
+
+	handle("GET /backup", PermBackup, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		blobs := q.Get("blobs") != "false"
+		b, err := storeOf(r).NewBackup(q.Get("since"))
+		switch {
+		case errors.Is(err, ErrBadToken):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		case errors.Is(err, ErrTokenExpired):
+			http.Error(w, err.Error(), http.StatusGone)
+			return
+		case err != nil:
+			log.Error("backup", "namespace", accessOf(r).namespace, "err", err)
+			http.Error(w, "backup failed", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/x-tar")
+		w.Header().Set("X-Backup-Token", b.Token())
+		if err := b.WriteTo(r.Context(), w, accessOf(r).namespace, blobs); err != nil {
+			log.Error("backup", "namespace", accessOf(r).namespace, "err", err)
+			// Break the connection: a cut tar must not look complete.
+			panic(http.ErrAbortHandler)
+		}
+		log.Info("backup written", "namespace", accessOf(r).namespace, "since", q.Get("since"), "token", b.Token())
 	})
 
 	root := http.NewServeMux()

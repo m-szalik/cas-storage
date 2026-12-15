@@ -1,11 +1,15 @@
 // Package client is the HTTP client for cas-storage:
-// put, fetch and delete immutable objects and manage their labels.
+// put, fetch and delete immutable objects, manage their labels, and back up
+// and restore a namespace.
 package client
 
 import (
+	"archive/tar"
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -275,4 +279,157 @@ func (c *Client) FindByLabels(ctx context.Context, sel map[string]string) ([]str
 		return nil, fmt.Errorf("storage: decode find result: %w", err)
 	}
 	return res.Hashes, nil
+}
+
+// ErrBackupExpired is answered for an incremental backup from a token the
+// server no longer covers: take a full backup.
+var ErrBackupExpired = errors.New("storage: backup token expired, take a full backup")
+
+// Backup streams a tar backup of the key's namespace: full when since is "",
+// otherwise incremental since that token (of an earlier backup). With blobs
+// false, objects stored as files on the server are left out. It answers the
+// stream (the caller closes it) and the token of this backup.
+func (c *Client) Backup(ctx context.Context, since string, blobs bool) (io.ReadCloser, string, error) {
+	q := url.Values{}
+	if since != "" {
+		q.Set("since", since)
+	}
+	if !blobs {
+		q.Set("blobs", "false")
+	}
+	u := c.base + "/backup"
+	if len(q) > 0 {
+		u += "?" + q.Encode()
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, "", err
+	}
+	resp, err := c.do(req)
+	if err != nil {
+		return nil, "", err
+	}
+	switch resp.StatusCode {
+	case http.StatusOK:
+		return resp.Body, resp.Header.Get("X-Backup-Token"), nil
+	case http.StatusGone:
+		goutils.CloseQuietly(resp.Body)
+		return nil, "", ErrBackupExpired
+	default:
+		goutils.CloseQuietly(resp.Body)
+		return nil, "", fmt.Errorf("storage: backup: %s", resp.Status)
+	}
+}
+
+// RestoreResult counts what Restore applied.
+type RestoreResult struct {
+	Manifest cas.BackupManifest
+	Objects  int // objects put
+	Labels   int // objects whose labels were set
+	Deleted  int // objects deleted (absent ones not counted)
+}
+
+// Restore applies one backup (a tar stream from Backup) to the key's
+// namespace through the ordinary API: it puts the objects, sets each listed
+// object's labels to exactly the backed-up ones and deletes the objects the
+// backup lists as deleted (which needs DELETE and a server allowing deletes).
+// Apply a full backup first, then its incrementals in order: with prevToken,
+// the token of the backup applied before, an incremental backup that does not
+// continue it is refused before anything is applied.
+func (c *Client) Restore(ctx context.Context, r io.Reader, prevToken string) (RestoreResult, error) {
+	var res RestoreResult
+	tr := tar.NewReader(r)
+	for first := true; ; first = false {
+		h, err := tr.Next()
+		if err == io.EOF {
+			if first {
+				return res, errors.New("storage: restore: empty archive")
+			}
+			return res, nil
+		}
+		if err != nil {
+			return res, fmt.Errorf("storage: restore: %w", err)
+		}
+		name := h.Name
+		if first != (name == "manifest.json") {
+			return res, fmt.Errorf("storage: restore: %s: manifest.json must come first, once", name)
+		}
+		switch {
+		case first:
+			if err := json.NewDecoder(tr).Decode(&res.Manifest); err != nil {
+				return res, fmt.Errorf("storage: restore: manifest: %w", err)
+			}
+			m := res.Manifest
+			if m.Format != cas.BackupFormat {
+				return res, fmt.Errorf("storage: restore: backup format %d, want %d", m.Format, cas.BackupFormat)
+			}
+			if prevToken != "" && m.Kind == "incremental" && m.Since != prevToken {
+				return res, fmt.Errorf("storage: restore: incremental backup since %s does not follow token %s", m.Since, prevToken)
+			}
+		case strings.HasPrefix(name, "objects/"):
+			want := strings.TrimPrefix(name, "objects/")
+			got, err := c.PutStream(ctx, tr)
+			if err != nil {
+				return res, fmt.Errorf("storage: restore %s: %w", want, err)
+			}
+			if got != want {
+				return res, fmt.Errorf("storage: restore %s: content hashes to %s", want, got)
+			}
+			res.Objects++
+		case strings.HasPrefix(name, "labels/") && strings.HasSuffix(name, ".json"):
+			hash := strings.TrimSuffix(strings.TrimPrefix(name, "labels/"), ".json")
+			var want map[string]string
+			if err := json.NewDecoder(tr).Decode(&want); err != nil {
+				return res, fmt.Errorf("storage: restore labels of %s: %w", hash, err)
+			}
+			if err := c.replaceLabels(ctx, hash, want); err != nil {
+				return res, fmt.Errorf("storage: restore labels of %s: %w", hash, err)
+			}
+			res.Labels++
+		case name == "deleted.txt":
+			sc := bufio.NewScanner(tr)
+			for sc.Scan() {
+				hash := strings.TrimSpace(sc.Text())
+				if hash == "" {
+					continue
+				}
+				// A future cut-off: deleted whenever it was put.
+				_, deleted, err := c.DeleteObject(ctx, hash, time.Now().Add(time.Hour))
+				if err != nil {
+					return res, fmt.Errorf("storage: restore: %w", err)
+				}
+				if deleted {
+					res.Deleted++
+				}
+			}
+			if err := sc.Err(); err != nil {
+				return res, fmt.Errorf("storage: restore: deleted.txt: %w", err)
+			}
+		default:
+			return res, fmt.Errorf("storage: restore: unknown entry %s", name)
+		}
+	}
+}
+
+// replaceLabels makes the object's labels exactly want.
+func (c *Client) replaceLabels(ctx context.Context, hash string, want map[string]string) error {
+	have, err := c.Labels(ctx, hash)
+	if err != nil {
+		return err
+	}
+	for k := range have {
+		if _, ok := want[k]; !ok {
+			if err := c.DeleteLabel(ctx, hash, k); err != nil {
+				return err
+			}
+		}
+	}
+	for k, v := range want {
+		if have[k] != v {
+			if err := c.SetLabel(ctx, hash, k, v); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }

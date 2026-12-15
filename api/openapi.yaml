@@ -12,7 +12,7 @@ info:
     `X-API-Key: <key>` or `Authorization: Bearer <key>`. A key belongs to one
     namespace, a fully separate store: an object or label of one namespace
     does not exist for the keys of another. A key grants some of the
-    permissions `READ`, `CREATE`, `DELETE` and `LABEL`; each operation names
+    permissions `READ`, `CREATE`, `DELETE`, `LABEL` and `BACKUP`; each operation names
     the one it needs. A missing or unknown key gets `401`, a key without the
     permission `403`.
 
@@ -32,6 +32,8 @@ tags:
     description: Store, read and delete immutable objects.
   - name: labels
     description: key=value labels on objects, and search by label.
+  - name: backup
+    description: Full and incremental backups of a namespace.
   - name: health
     description: Liveness, without an API key.
 
@@ -320,6 +322,72 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /backup:
+    get:
+      tags: [backup]
+      operationId: backup
+      summary: Back up the namespace
+      description: |
+        Streams a tar archive of the key's namespace. Permission `BACKUP`.
+        Without `since` it is a full backup: every object with its labels.
+        With `since` (the token of an earlier backup) it is incremental: the
+        objects put, the labels changed and the objects deleted since then.
+        Applied in order (full, then incrementals), backups rebuild the
+        namespace through the ordinary API (`cascli restore`).
+
+        Entries, in this order:
+        `manifest.json` (format, namespace, kind, since, token, created, blobs);
+        `objects/<hash>` (content, uncompressed);
+        `labels/<hash>.json` (the object's labels; `{}` in an incremental
+        backup when they were all removed);
+        `deleted.txt` (incremental only: deleted hashes, one per line).
+
+        The change log behind incremental backups is kept for 90 days; a
+        token older than that gets `410`. Objects put or deleted while a
+        backup is written may or may not be in it; the next incremental
+        backup has them. An error while streaming breaks the connection, so
+        a cut archive never looks complete.
+      parameters:
+        - name: since
+          in: query
+          description: Token of an earlier backup (its `X-Backup-Token`); omit for a full backup.
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{16}-[0-9]+$"
+        - name: blobs
+          in: query
+          description: "`false` leaves out the content of objects stored as files (not inline)."
+          schema:
+            type: boolean
+            default: true
+      responses:
+        "200":
+          description: The backup.
+          headers:
+            X-Backup-Token:
+              description: Pass as `since` to the next incremental backup.
+              schema:
+                type: string
+          content:
+            application/x-tar:
+              schema:
+                type: string
+                format: binary
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "410":
+          description: The token is too old or of another database; take a full backup.
+          content:
+            text/plain:
+              schema:
+                type: string
         "500":
           $ref: "#/components/responses/InternalError"
 
