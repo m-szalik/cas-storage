@@ -23,6 +23,7 @@ import (
 // commit, or between a commit and its removal), never an object.
 //
 //	bucket "objects": <32-byte hash> -> record (see record.encode)
+//	bucket "blobs":   <32-byte hash> -> stored bytes of an inline object
 //	bucket "meta":    "catalog" -> format version, once the catalog is complete
 //	                  "clean"   -> present while the store is closed cleanly
 
@@ -37,11 +38,13 @@ const (
 
 // Where an object's bytes are kept (record.loc).
 const (
-	locLocal uint8 = 1 // the Store's Backend
+	locInline uint8 = 0 // bucket "blobs" (see inline.go)
+	locLocal  uint8 = 1 // the Store's Backend
 )
 
 var (
 	objectsBucket = []byte("objects")
+	blobsBucket   = []byte("blobs")
 	metaBucket    = []byte("meta")
 
 	metaCatalog = []byte("catalog")
@@ -148,7 +151,7 @@ func (s *Store) openDB(root string) error {
 		return fmt.Errorf("cas: open %s: %w", path, err)
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{labelsBucket, indexBucket, objectsBucket, metaBucket} {
+		for _, b := range [][]byte{labelsBucket, indexBucket, objectsBucket, blobsBucket, metaBucket} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}

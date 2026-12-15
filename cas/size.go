@@ -12,6 +12,10 @@ import (
 // max_upload_size.
 const DefaultMaxUploadSize ByteSize = 500 * 1000 * 1000
 
+// DefaultInlineMaxSize applies when neither the config nor the namespace sets
+// inline_max_size.
+const DefaultInlineMaxSize ByteSize = 16 << 10
+
 // ByteSize is a size in bytes, written in YAML as a number of bytes or with a
 // unit: B, KB, MB, GB, TB (powers of 1000) or KiB, MiB, GiB, TiB (powers of
 // 1024), e.g. "500MB". Zero means no limit.

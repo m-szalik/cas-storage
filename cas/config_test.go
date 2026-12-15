@@ -74,21 +74,23 @@ func TestLoadConfigRejectsInvalid(t *testing.T) {
 	}
 	good := "0123456789abcdef"
 	for name, c := range map[string]struct{ yaml, want string }{
-		"malformed":        {"namespaces: [", "yaml"},
-		"unknown field":    {"namespace:\n  a: {}", "field namespace not found"},
-		"bad ns name":      {"namespaces:\n  Docs: {}", "invalid namespace name"},
-		"ns name too long": {"namespaces:\n  " + strings.Repeat("a", 64) + ": {}", "invalid namespace name"},
-		"shared path":      {"namespaces:\n  a: {path: /tmp/x}\n  b: {path: /tmp/x/}", "share the path"},
-		"short key":        {"namespaces:\n  a: {}\nkeys:" + key("short", "a", "READ"), "shorter than 16"},
-		"empty key":        {"namespaces:\n  a: {}\nkeys:" + key("", "a", "READ"), "shorter than 16"},
-		"duplicate key":    {"namespaces:\n  a: {}\n  b: {}\nkeys:" + key(good, "a", "READ") + key(good, "b", "READ"), "duplicate key"},
-		"unknown ns":       {"namespaces:\n  a: {}\nkeys:" + key(good, "b", "READ"), "unknown namespace"},
-		"unknown perm":     {"namespaces:\n  a: {}\nkeys:" + key(good, "a", "READ, WRITE"), "unknown permission"},
-		"lowercase perm":   {"namespaces:\n  a: {}\nkeys:" + key(good, "a", "read"), "unknown permission"},
-		"no perms":         {"namespaces:\n  a: {}\nkeys:" + key(good, "a", ""), "no permissions"},
-		"ns in ns":         {"namespaces:\n  a: {path: /tmp/x}\n  b: {path: /tmp/x/labels}", "path inside namespace a"},
-		"bad size":         {"max_upload_size: 5XB", "invalid size"},
-		"negative size":    {"namespaces:\n  a: {max_upload_size: -1}", "invalid size"},
+		"malformed":         {"namespaces: [", "yaml"},
+		"unknown field":     {"namespace:\n  a: {}", "field namespace not found"},
+		"bad ns name":       {"namespaces:\n  Docs: {}", "invalid namespace name"},
+		"ns name too long":  {"namespaces:\n  " + strings.Repeat("a", 64) + ": {}", "invalid namespace name"},
+		"shared path":       {"namespaces:\n  a: {path: /tmp/x}\n  b: {path: /tmp/x/}", "share the path"},
+		"short key":         {"namespaces:\n  a: {}\nkeys:" + key("short", "a", "READ"), "shorter than 16"},
+		"empty key":         {"namespaces:\n  a: {}\nkeys:" + key("", "a", "READ"), "shorter than 16"},
+		"duplicate key":     {"namespaces:\n  a: {}\n  b: {}\nkeys:" + key(good, "a", "READ") + key(good, "b", "READ"), "duplicate key"},
+		"unknown ns":        {"namespaces:\n  a: {}\nkeys:" + key(good, "b", "READ"), "unknown namespace"},
+		"unknown perm":      {"namespaces:\n  a: {}\nkeys:" + key(good, "a", "READ, WRITE"), "unknown permission"},
+		"lowercase perm":    {"namespaces:\n  a: {}\nkeys:" + key(good, "a", "read"), "unknown permission"},
+		"no perms":          {"namespaces:\n  a: {}\nkeys:" + key(good, "a", ""), "no permissions"},
+		"ns in ns":          {"namespaces:\n  a: {path: /tmp/x}\n  b: {path: /tmp/x/labels}", "path inside namespace a"},
+		"bad size":          {"max_upload_size: 5XB", "invalid size"},
+		"negative size":     {"namespaces:\n  a: {max_upload_size: -1}", "invalid size"},
+		"inline too big":    {"inline_max_size: 2MiB", "inline_max_size above"},
+		"ns inline too big": {"namespaces:\n  a: {inline_max_size: 2MiB}", "inline_max_size above"},
 	} {
 		_, err := LoadConfig(writeConfig(t, c.yaml), t.TempDir(), false)
 		if err == nil || !strings.Contains(err.Error(), c.want) {
@@ -118,6 +120,30 @@ namespaces:
 	}
 	if a, b := auth.Namespaces["a"].MaxUploadSize, auth.Namespaces["b"].MaxUploadSize; a != 10_000 || b != 1024 {
 		t.Fatalf("a = %d, b = %d", a, b)
+	}
+}
+
+func TestInlineMaxSize(t *testing.T) {
+	auth, err := LoadConfig(writeConfig(t, `
+namespaces:
+  dflt: {}
+  big: {inline_max_size: 64KiB}
+  none: {inline_max_size: 0}
+`), t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for ns, want := range map[string]int64{"dflt": 16 << 10, "big": 64 << 10, "none": 0} {
+		if got := auth.Namespaces[ns].InlineMaxSize; got != want {
+			t.Errorf("%s: InlineMaxSize = %d, want %d", ns, got, want)
+		}
+	}
+	auth, err = LoadConfig(writeConfig(t, "inline_max_size: 4KiB\nnamespaces:\n  a: {}"), t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := auth.Namespaces["a"].InlineMaxSize; got != 4096 {
+		t.Fatalf("a = %d", got)
 	}
 }
 

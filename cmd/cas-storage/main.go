@@ -54,6 +54,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// Objects small enough to be kept inline (stored before inlining existed,
+	// or before inline_max_size grew) move into the catalog database before
+	// the server listens.
+	for name, store := range auth.Namespaces {
+		if err := store.MoveInline(ctx, log.With("namespace", name)); err != nil {
+			log.Error("move small objects inline", "namespace", name, "err", err)
+			_ = auth.Close()
+			os.Exit(1)
+		}
+	}
+
 	// After an unclean shutdown, blobs left without a catalog record are
 	// removed in the background.
 	for name, store := range auth.Namespaces {

@@ -8,6 +8,7 @@
 package cas
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -43,6 +44,9 @@ type Store struct {
 	// MaxUploadSize is the largest object the HTTP API accepts, 0 for no
 	// limit (Put itself does not check it).
 	MaxUploadSize int64
+	// InlineMaxSize is the largest object kept inline, in the catalog
+	// database instead of a blob of its own; 0 keeps none inline.
+	InlineMaxSize int64
 	// locks serialise, per hash, the steps that pick or change an object's
 	// stored form or its labels (lock striping: different objects rarely
 	// share a lock, so they do not wait for each other).
@@ -143,8 +147,9 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 	}
 
 	hash = hex.EncodeToString(h.Sum(nil))
+	inline := s.InlineMaxSize > 0 && size <= s.InlineMaxSize
 	src, b := tmpName, Blob{Hash: hash}
-	if s.Compress && !s.exists(hash) {
+	if s.Compress && !inline && !s.exists(hash) {
 		gz, err := s.compressFile(tmp, size)
 		if err != nil {
 			_ = tmp.Close()
@@ -163,6 +168,17 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 	now := time.Now()
 	if found, err := s.touch(hash, now); err != nil || found {
 		return hash, size, found, err
+	}
+	if inline {
+		data, gz, err := s.inlineData(tmpName)
+		if err != nil {
+			return "", 0, false, err
+		}
+		rec := record{loc: locInline, gzip: gz, size: size, stored: int64(len(data)), mtime: now}
+		if err := s.db.Batch(func(tx *bolt.Tx) error { return putInline(tx, hash, rec, data) }); err != nil {
+			return "", 0, false, fmt.Errorf("cas: catalog: %w", err)
+		}
+		return hash, size, false, nil
 	}
 	rec := record{loc: locLocal, gzip: b.Gzip, size: size, stored: size, mtime: now}
 	if b.Gzip {
@@ -214,7 +230,16 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 	// The stored form can change between the lookup and the open (a
 	// concurrent compression or delete): look again a few times.
 	for attempt := 0; ; attempt++ {
-		rec, found, err := s.record(hash)
+		var rec record
+		var found bool
+		var data []byte
+		err := s.db.View(func(tx *bolt.Tx) (err error) {
+			rec, found, err = getRecord(tx, hash)
+			if found && rec.loc == locInline {
+				data = bytes.Clone(tx.Bucket(blobsBucket).Get(hashKey(hash)))
+			}
+			return err
+		})
 		if err != nil {
 			return nil, ObjectInfo{}, err
 		}
@@ -222,6 +247,14 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 			return nil, ObjectInfo{}, ErrNotFound
 		}
 		info := ObjectInfo{Size: rec.size, ModTime: rec.mtime, Gzip: rec.gzip}
+		if rec.loc == locInline {
+			if rec.gzip {
+				if data, err = gunzip(data); err != nil {
+					return nil, ObjectInfo{}, fmt.Errorf("cas: inline object %s: %w", hash, err)
+				}
+			}
+			return bytesBlob{bytes.NewReader(data)}, info, nil
+		}
 		r, bi, err := s.blobs.Open(Blob{Hash: hash, Gzip: rec.gzip})
 		if errors.Is(err, ErrNotFound) {
 			if attempt < 2 {
@@ -268,10 +301,16 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 		if err := putLabels(tx, hash, nil); err != nil {
 			return err
 		}
+		if err := tx.Bucket(blobsBucket).Delete(hashKey(hash)); err != nil {
+			return err
+		}
 		return tx.Bucket(objectsBucket).Delete(hashKey(hash))
 	})
 	if err != nil {
 		return 0, false, err
+	}
+	if rec.loc == locInline {
+		return rec.size, true, nil
 	}
 	if err := s.blobs.Remove(Blob{Hash: hash, Gzip: rec.gzip}); err != nil && !errors.Is(err, ErrNotFound) {
 		s.dirty.Store(true) // the next start collects it

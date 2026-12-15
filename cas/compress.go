@@ -100,10 +100,21 @@ func (s *Store) CompressExisting(ctx context.Context, log *slog.Logger) error {
 	var scanned, compressed int
 	var before, after int64
 	err := s.walkRecords(ctx, func(hash string, rec record) error {
-		if rec.gzip || rec.loc != locLocal {
+		if rec.gzip {
 			return nil
 		}
 		scanned++
+		if rec.loc == locInline {
+			gz, err := s.compressInline(hash)
+			if err != nil {
+				log.Warn("compress object", "hash", hash, "err", err)
+			} else if gz > 0 {
+				compressed++
+				before += rec.stored
+				after += gz
+			}
+			return nil
+		}
 		tmp, err := s.compressBlob(Blob{Hash: hash}, rec.stored)
 		if err != nil {
 			log.Warn("compress object", "hash", hash, "err", err)

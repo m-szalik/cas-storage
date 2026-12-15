@@ -33,7 +33,10 @@ var namespaceRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 type Config struct {
 	// MaxUploadSize caps a POST /objects body; unset means
 	// DefaultMaxUploadSize, 0 no limit.
-	MaxUploadSize *ByteSize                  `yaml:"max_upload_size"`
+	MaxUploadSize *ByteSize `yaml:"max_upload_size"`
+	// InlineMaxSize: objects up to this size are kept in the catalog
+	// database instead of a file; unset means DefaultInlineMaxSize, 0 none.
+	InlineMaxSize *ByteSize                  `yaml:"inline_max_size"`
 	Namespaces    map[string]NamespaceConfig `yaml:"namespaces"`
 	Keys          []KeyConfig                `yaml:"keys"`
 }
@@ -44,6 +47,8 @@ type NamespaceConfig struct {
 	Path string `yaml:"path"`
 	// MaxUploadSize overrides Config.MaxUploadSize for this namespace.
 	MaxUploadSize *ByteSize `yaml:"max_upload_size"`
+	// InlineMaxSize overrides Config.InlineMaxSize for this namespace.
+	InlineMaxSize *ByteSize `yaml:"inline_max_size"`
 }
 
 // KeyConfig is one API key, bound to exactly one namespace.
@@ -98,9 +103,19 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 	if c.MaxUploadSize != nil {
 		maxUpload = *c.MaxUploadSize
 	}
+	inlineMax := DefaultInlineMaxSize
+	if c.InlineMaxSize != nil {
+		inlineMax = *c.InlineMaxSize
+	}
+	if inlineMax > MaxInlineSize {
+		return nil, fmt.Errorf("inline_max_size above %d bytes", MaxInlineSize)
+	}
 	for name, ns := range c.Namespaces {
 		if !namespaceRe.MatchString(name) {
 			return nil, fmt.Errorf("invalid namespace name %q", name)
+		}
+		if ns.InlineMaxSize != nil && *ns.InlineMaxSize > MaxInlineSize {
+			return nil, fmt.Errorf("namespace %s: inline_max_size above %d bytes", name, MaxInlineSize)
 		}
 		p := ns.Path
 		if p == "" {
@@ -161,8 +176,13 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 		}
 		s.Compress = compress
 		s.MaxUploadSize = int64(maxUpload)
-		if ns := c.Namespaces[name]; ns.MaxUploadSize != nil {
+		ns := c.Namespaces[name]
+		if ns.MaxUploadSize != nil {
 			s.MaxUploadSize = int64(*ns.MaxUploadSize)
+		}
+		s.InlineMaxSize = int64(inlineMax)
+		if ns.InlineMaxSize != nil {
+			s.InlineMaxSize = int64(*ns.InlineMaxSize)
 		}
 		auth.Namespaces[name] = s
 	}
