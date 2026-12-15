@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
@@ -311,4 +312,48 @@ func (s *Store) walkRecords(ctx context.Context, fn func(hash string, r record) 
 		}
 		after = page[len(page)-1].key
 	}
+}
+
+// CollectOrphans removes the blobs that have no record (left by a crash
+// between a blob's import and its commit, or between a commit and the
+// removal it was for). It walks the whole Backend, so it runs only when the
+// last run did not close the store cleanly.
+func (s *Store) CollectOrphans(ctx context.Context, log *slog.Logger) error {
+	if s.wasClean {
+		return nil
+	}
+	start := time.Now()
+	var removed int
+	var freed int64
+	err := s.blobs.Walk(ctx, func(b Blob, info BlobInfo) error {
+		orphan, err := s.removeOrphan(b)
+		if err != nil {
+			log.Warn("collect orphan", "hash", b.Hash, "gzip", b.Gzip, "err", err)
+			return nil
+		}
+		if orphan {
+			removed++
+			freed += info.Size
+		}
+		return nil
+	})
+	log.Info("orphan blobs collected", "removed", removed, "freed_bytes", freed, "dur", time.Since(start).String())
+	return err
+}
+
+// removeOrphan removes b when no record names it, under its hash's lock (a
+// Put may be between its import and its commit), and reports whether it did.
+func (s *Store) removeOrphan(b Blob) (bool, error) {
+	defer s.lock(b.Hash)()
+	rec, found, err := s.record(b.Hash)
+	if err != nil {
+		return false, err
+	}
+	if found && rec.loc == locLocal && rec.gzip == b.Gzip {
+		return false, nil
+	}
+	if err := s.blobs.Remove(b); err != nil && !errors.Is(err, ErrNotFound) {
+		return false, err
+	}
+	return true, nil
 }

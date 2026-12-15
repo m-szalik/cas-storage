@@ -3,6 +3,7 @@ package cas
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestRecordRoundTrip(t *testing.T) {
@@ -140,5 +143,69 @@ func TestMissingBlobIsAnError(t *testing.T) {
 	h2 := withTestKey(Handler(testAuth(s), slog.New(slog.DiscardHandler), false))
 	if code, _ := call(t, h2, "GET", "/objects/"+h, ""); code != http.StatusInternalServerError {
 		t.Fatalf("GET = %d", code)
+	}
+}
+
+// crash closes the store's database without marking it clean.
+func crash(t *testing.T, s *Store) {
+	t.Helper()
+	if err := s.db.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// dropRecord removes hash's record, as a crash between a blob's import and
+// its commit leaves it.
+func dropRecord(t *testing.T, s *Store, hash string) {
+	t.Helper()
+	if err := s.db.Update(func(tx *bolt.Tx) error {
+		return tx.Bucket(objectsBucket).Delete(hashKey(hash))
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestOrphansCollectedAfterACrash(t *testing.T) {
+	log := slog.New(slog.DiscardHandler)
+	root := t.TempDir()
+	s, _ := Open(root)
+	kept, _, _, _ := s.Put(bytes.NewReader(pdfDoc))
+	orphan, _, _, _ := s.Put(bytes.NewReader(xmlDoc))
+	dropRecord(t, s, orphan)
+	_ = s.Close()
+
+	// Closed cleanly: nothing is walked, the orphan stays.
+	s, _ = Open(root)
+	if err := s.CollectOrphans(context.Background(), log); err != nil {
+		t.Fatal(err)
+	}
+	if p, _ := onDisk(t, s, orphan); !p {
+		t.Fatal("orphan collected after a clean close")
+	}
+	crash(t, s)
+
+	s, _ = Open(root)
+	defer s.Close()
+	if err := s.CollectOrphans(context.Background(), log); err != nil {
+		t.Fatal(err)
+	}
+	if p, gz := onDisk(t, s, orphan); p || gz {
+		t.Fatal("orphan kept")
+	}
+	if got, _ := readBack(t, s, kept); !bytes.Equal(got, pdfDoc) {
+		t.Fatal("cataloged object lost")
+	}
+}
+
+// A failed blob removal leaves the store dirty: not marked clean at Close.
+func TestDirtyStoreNotMarkedClean(t *testing.T) {
+	root := t.TempDir()
+	s, _ := Open(root)
+	s.dirty.Store(true)
+	_ = s.Close()
+	s, _ = Open(root)
+	defer s.Close()
+	if s.wasClean {
+		t.Fatal("dirty store reopened as clean")
 	}
 }

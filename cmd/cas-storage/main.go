@@ -54,6 +54,17 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	// After an unclean shutdown, blobs left without a catalog record are
+	// removed in the background.
+	for name, store := range auth.Namespaces {
+		nsLog := log.With("namespace", name)
+		go func() {
+			if err := store.CollectOrphans(ctx, nsLog); err != nil && ctx.Err() == nil {
+				nsLog.Error("collect orphan blobs", "err", err)
+			}
+		}()
+	}
+
 	if compress {
 		for name, store := range auth.Namespaces {
 			nsLog := log.With("namespace", name)

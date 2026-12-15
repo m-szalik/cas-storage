@@ -69,7 +69,9 @@ catalog and labels kept under `<root>` whatever the provider.
 4. A put of an object that already exists only refreshes its last-put time.
    `DELETE` compares `unused_before` with that time, so a caller that re-puts
    an object protects it from a concurrent prune.
-5. Leftovers in `tmp/` are removed at start.
+5. Leftovers in `tmp/` are removed at start. After an unclean shutdown (or a
+   failed blob removal) the blobs without a record are removed in the
+   background at start.
 6. Labels live in the same database: a bucket of the labels by hash and an
    index bucket (`key\0value\0hash`) that the search scans by prefix.
    Concurrent changes share one commit.
