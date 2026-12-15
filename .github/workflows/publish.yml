@@ -1,12 +1,12 @@
 # Publishes the container image and the Helm chart to GHCR.
-#   push to main: image tags main, sha-<short>
+#   push to master: image tags master, sha-<short>
 #   tag v1.2.3:   image tags 1.2.3, 1.2, latest; chart 1.2.3 (appVersion 1.2.3)
 #                 at oci://ghcr.io/<owner>/charts/cas-storage
 name: publish
 
 on:
   push:
-    branches: [main]
+    branches: [master]
     tags: ['v*']
 
 permissions:

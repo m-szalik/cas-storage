@@ -295,7 +295,7 @@ A change to `config` restarts the pod (config checksum annotation); with
 
 `.github/workflows/publish.yml` runs the tests and `helm lint`, then:
 
-1. On a push to `main`: image `ghcr.io/m-szalik/cas-storage` tagged `main` and
+1. On a push to `master`: image `ghcr.io/m-szalik/cas-storage` tagged `master` and
    `sha-<short>`.
 2. On a tag `v1.2.3`: image tagged `1.2.3`, `1.2` and `latest`, and chart
    `1.2.3` (appVersion `1.2.3`, so it runs that image) pushed to
