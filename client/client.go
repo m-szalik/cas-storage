@@ -8,6 +8,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -27,6 +28,7 @@ import (
 type Client struct {
 	base   string
 	apiKey string
+	tls    *tls.Config
 	http   *http.Client
 }
 
@@ -38,23 +40,28 @@ func WithAPIKey(key string) Option {
 	return func(c *Client) { c.apiKey = key }
 }
 
+// WithTLSConfig uses cfg for https connections (a custom CA, or skipping the
+// verification for a port-forward).
+func WithTLSConfig(cfg *tls.Config) Option {
+	return func(c *Client) { c.tls = cfg }
+}
+
 // New returns a client for baseURL (e.g. http://cas-storage:8080). The HTTP
 // client has no total timeout: it would cut off OpenObject's streamed body and
 // PutStream's arbitrarily large upload (a whole archived document) after 60s. Instead only the connection phases are bounded; per-call contexts remain
 // the cancellation mechanism.
 func New(baseURL string, opts ...Option) *Client {
-	c := &Client{
-		base: strings.TrimRight(baseURL, "/"),
-		http: &http.Client{
-			Transport: &http.Transport{
-				DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
-				ResponseHeaderTimeout: 60 * time.Second,
-				TLSHandshakeTimeout:   10 * time.Second,
-			},
-		},
-	}
+	c := &Client{base: strings.TrimRight(baseURL, "/")}
 	for _, o := range opts {
 		o(c)
+	}
+	c.http = &http.Client{
+		Transport: &http.Transport{
+			DialContext:           (&net.Dialer{Timeout: 10 * time.Second}).DialContext,
+			ResponseHeaderTimeout: 60 * time.Second,
+			TLSHandshakeTimeout:   10 * time.Second,
+			TLSClientConfig:       c.tls,
+		},
 	}
 	return c
 }

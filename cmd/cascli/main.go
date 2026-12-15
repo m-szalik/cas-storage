@@ -1,8 +1,10 @@
 // Command cascli is a command-line client for cas-storage.
 //
-// The server and the API key come from the environment: CAS_URL (default
-// http://localhost:8080) and CAS_API_KEY (required). The key is never a flag,
-// so it stays out of the shell history and the process list.
+// The server and the API key come from a context of the config file
+// (--context, or the current one; see `cascli config`) or from the
+// environment: CAS_URL (default http://localhost:8080) and CAS_API_KEY. The
+// key is never a flag, so it stays out of the shell history and the process
+// list.
 package main
 
 import (
@@ -33,9 +35,7 @@ var errAbsent = errors.New("object absent")
 func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
-	baseURL := goutils.Env("CAS_URL", "http://localhost:8080")
-	apiKey := goutils.Env("CAS_API_KEY", "")
-	err := newRootCmd(baseURL, apiKey, os.Stdin, os.Stdout).ExecuteContext(ctx)
+	err := newRootCmd(os.Getenv, os.Stdin, os.Stdout).ExecuteContext(ctx)
 	switch {
 	case err == nil:
 	case errors.Is(err, errAbsent):
@@ -46,26 +46,33 @@ func main() {
 	}
 }
 
-func newRootCmd(baseURL, apiKey string, in io.Reader, out io.Writer) *cobra.Command {
-	cl := func() *client.Client { return client.New(baseURL, client.WithAPIKey(apiKey)) }
+func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.Command {
+	var contextName string
+	var tgt target // resolved before every command but `config`
+	cl := func() *client.Client {
+		return client.New(tgt.url, client.WithAPIKey(tgt.key), client.WithTLSConfig(tgt.tls))
+	}
 
 	root := &cobra.Command{
 		Use:     "cascli",
 		Short:   "Command-line client for cas-storage",
 		Version: version,
 		Long: "Command-line client for cas-storage.\n\n" +
+			"The server and key come from --context, else from the environment, else from the\n" +
+			"current context of the config file (see cascli config).\n\n" +
 			"Environment:\n" +
-			"  CAS_URL      server URL (default http://localhost:8080)\n" +
-			"  CAS_API_KEY  API key (required)",
+			"  CAS_URL        server URL (default http://localhost:8080)\n" +
+			"  CAS_API_KEY    API key\n" +
+			"  CASCLI_CONFIG  config file (default ~/.config/cascli/config.yaml)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRunE: func(*cobra.Command, []string) error {
-			if apiKey == "" {
-				return errors.New("CAS_API_KEY is not set")
-			}
-			return nil
+			var err error
+			tgt, err = resolveTarget(getenv, contextName)
+			return err
 		},
 	}
+	root.PersistentFlags().StringVar(&contextName, "context", "", "context of the config file to use")
 	root.SetIn(in)
 	root.SetOut(out)
 
@@ -352,7 +359,7 @@ func newRootCmd(baseURL, apiKey string, in io.Reader, out io.Writer) *cobra.Comm
 				enc.SetIndent("", "  ")
 				return enc.Encode(st)
 			}
-			return printStatus(cmd.OutOrStdout(), baseURL, st)
+			return printStatus(cmd.OutOrStdout(), tgt.url, st)
 		},
 	}
 	status.Flags().BoolVar(&statusJSON, "json", false, "print the JSON answered by the server")
@@ -378,7 +385,7 @@ func newRootCmd(baseURL, apiKey string, in io.Reader, out io.Writer) *cobra.Comm
 	}
 	metrics.Flags().BoolVar(&metricsRaw, "raw", false, "print the Prometheus text format")
 
-	root.AddCommand(put, get, exists, del, labels, label, find, backup, restore, status, metrics)
+	root.AddCommand(put, get, exists, del, labels, label, find, backup, restore, status, metrics, newConfigCmd(getenv))
 	return root
 }
 

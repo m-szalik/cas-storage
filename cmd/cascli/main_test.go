@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
@@ -18,6 +19,14 @@ const testKey = "cli-key-0123456789abcdef"
 
 func testServer(t *testing.T) string {
 	t.Helper()
+	srv := httptest.NewServer(testHandler(t))
+	t.Cleanup(srv.Close)
+	return srv.URL
+}
+
+// testHandler serves namespace t, where testKey may do everything.
+func testHandler(t *testing.T) http.Handler {
+	t.Helper()
 	auth, err := cas.Config{
 		Namespaces: map[string]cas.NamespaceConfig{"t": {}},
 		Keys: []cas.KeyConfig{{Key: testKey, Namespace: "t",
@@ -26,19 +35,20 @@ func testServer(t *testing.T) string {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewServer(cas.Handler(auth, slog.New(slog.DiscardHandler), true))
-	t.Cleanup(func() {
-		srv.Close()
-		_ = auth.Close()
-	})
-	return srv.URL
+	t.Cleanup(func() { _ = auth.Close() })
+	return cas.Handler(auth, slog.New(slog.DiscardHandler), true)
+}
+
+// envOf answers a getenv over vars only.
+func envOf(vars map[string]string) func(string) string {
+	return func(k string) string { return vars[k] }
 }
 
 // run executes cascli with args against url and returns its stdout.
 func run(t *testing.T, url, stdin string, args ...string) (string, error) {
 	t.Helper()
 	var out bytes.Buffer
-	cmd := newRootCmd(url, testKey, strings.NewReader(stdin), &out)
+	cmd := newRootCmd(envOf(map[string]string{"CAS_URL": url, "CAS_API_KEY": testKey}), strings.NewReader(stdin), &out)
 	cmd.SetArgs(args)
 	err := cmd.Execute()
 	return out.String(), err
@@ -189,7 +199,7 @@ func TestCLIErrors(t *testing.T) {
 	url := testServer(t)
 	for key, want := range map[string]string{"wrong-key-0123456789": "401", "": "CAS_API_KEY is not set"} {
 		var out bytes.Buffer
-		cmd := newRootCmd(url, key, strings.NewReader("x"), &out)
+		cmd := newRootCmd(envOf(map[string]string{"CAS_URL": url, "CAS_API_KEY": key}), strings.NewReader("x"), &out)
 		cmd.SetArgs([]string{"put", "-"})
 		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), want) {
 			t.Fatalf("key %q: %v, want %q", key, err, want)

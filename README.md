@@ -179,7 +179,7 @@ may not be another namespace's `objects`, `tmp`, `labels`, `labels.db` or `store
 ```go
 import "github.com/m-szalik/cas-storage/client"
 
-c := client.New("http://cas-storage:8080", client.WithAPIKey(key))
+c := client.New("http://cas-storage:8080", client.WithAPIKey(key)) // + client.WithTLSConfig(cfg)
 hash, err := c.PutObject(ctx, data)       // or PutStream(ctx, r)
 body, err := c.GetObject(ctx, hash)       // or OpenObject(ctx, hash) to stream
 ok, err := c.HeadObject(ctx, hash)
@@ -200,13 +200,30 @@ res, err := c.Restore(ctx, tar, "")         // previous token, or "" (refuses a 
 
 `cascli` (a binary from the GitHub Releases, `go install
 github.com/m-szalik/cas-storage/cmd/cascli@latest`, or `task build` →
-`bin/cascli`) wraps the Go client. The server and the key come
-from the environment only, so the key stays out of the shell history:
+`bin/cascli`) wraps the Go client. The server and the key come from a context
+of the config file, like a kubeconfig, or from the environment; the key is
+never a flag, so it stays out of the shell history.
 
 ```sh
-export CAS_URL=http://cas-storage:8080   # default http://localhost:8080
-export CAS_API_KEY=a-long-random-secret  # required
+# Contexts live in $CASCLI_CONFIG (default ~/.config/cascli/config.yaml, mode 0600).
+cascli config set-context prod --url https://cas.example.com --api-key-env CAS_PROD_KEY
+cascli config set-context ops  --url https://cas.example.com --api-key-command "pass show cas/ops"
+echo "$KEY" | cascli config set-context local --url https://localhost:8443 \
+    --api-key-stdin --insecure-skip-tls-verify          # e.g. through kubectl port-forward
+cascli config set-context prod --certificate-authority ca.pem   # change one field
+cascli config get-contexts                              # * marks the current one
+cascli config use-context prod
+cascli config current-context | view | delete-context <name>
 
+cascli --context local status                           # one command on another context
+```
+
+The server and key come from `--context`, else from `CAS_URL` (default
+`http://localhost:8080`) and `CAS_API_KEY`, else from the current context. A
+key stored in the file (`--api-key-stdin`) is refused when the file is
+readable by others.
+
+```sh
 hash=$(cascli put report.pdf -l kind=pdf -l year=2026)   # or: cascli put - < file
 cascli get "$hash" -o report.pdf          # stdout without -o
 cascli exists "$hash"                     # exit 0 present, 1 absent
