@@ -48,6 +48,7 @@ spec:
     spec:
       securityContext:
         fsGroup: 65532
+        fsGroupChangePolicy: OnRootMismatch
       containers:
         - name: cas-storage
           image: cas-storage:latest

@@ -224,7 +224,12 @@ Errors exit with 2 (and `exists` with 1 for an absent object).
 `config.example.yaml`, namespace `dev`), `image`, `deploy NS=<namespace>`
 (applies `deploy/kubernetes.yaml`, which carries the config as a Secret
 mounted at `/etc/cas-storage`; replace its placeholder keys), `helm:lint`,
-`helm:template [VALUES=<file>]`, `helm:install NS=<namespace> [VALUES=<file>]`.
+`helm:template [VALUES=<file>]`, `helm:install NS=<namespace> [VALUES=<file>]`,
+`backup OUT=<file> [SINCE=<token>]` (with `CAS_URL` and `CAS_API_KEY` set).
+
+The Helm chart sets `fsGroupChangePolicy: OnRootMismatch` (no recursive chown
+of every object at start) and a startup probe allowing 15 minutes for the
+first start after an upgrade, which builds the catalog before listening.
 
 ## Helm chart
 

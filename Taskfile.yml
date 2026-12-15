@@ -81,6 +81,14 @@ tasks:
     cmds:
       - 'kubectl -n {{.NS}} apply -f deploy/kubernetes.yaml'
 
+  backup:
+    desc: 'Write a backup of the namespace of $CAS_API_KEY at $CAS_URL with bin/cascli and print its token, e.g. task backup OUT=full.tar [SINCE=<token>]'
+    deps: [build]
+    requires:
+      vars: [OUT]
+    cmds:
+      - './bin/cascli backup -o {{.OUT}}{{if .SINCE}} --since {{.SINCE}}{{end}}'
+
   openapi:lint:
     desc: Lint api/openapi.yaml with Redocly (needs npx)
     cmds:

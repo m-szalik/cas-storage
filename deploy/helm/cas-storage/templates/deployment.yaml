@@ -64,6 +64,14 @@ spec:
             - name: config
               mountPath: /etc/cas-storage
               readOnly: true
+          # The first start after an upgrade builds the catalog before the
+          # server listens: allow it up to 15 minutes.
+          startupProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            periodSeconds: 10
+            failureThreshold: 90
           readinessProbe:
             httpGet:
               path: /healthz

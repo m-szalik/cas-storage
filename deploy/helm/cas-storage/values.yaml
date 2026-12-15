@@ -62,6 +62,9 @@ podSecurityContext:
   runAsUser: 65532
   runAsGroup: 65532
   fsGroup: 65532
+  # Change the volume's ownership only when its root does not match: a
+  # recursive chown of every object would slow each start down.
+  fsGroupChangePolicy: OnRootMismatch
 
 securityContext:
   allowPrivilegeEscalation: false
