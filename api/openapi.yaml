@@ -417,6 +417,30 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /metrics:
+    get:
+      tags: [status]
+      operationId: metrics
+      summary: Prometheus metrics
+      description: |
+        The metrics of the key's namespace and the instance-wide ones in the
+        Prometheus text format: requests by namespace, route, method and
+        code, request duration by route, bytes received and sent, requests in
+        flight, object counts and bytes, database size, change log, orphans,
+        volume. Permission `STATUS`. The metrics of every namespace are served
+        without a key on `METRICS_ADDR` when set, for Prometheus.
+      responses:
+        "200":
+          description: The metrics.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
   /healthz:
     get:
       tags: [health]

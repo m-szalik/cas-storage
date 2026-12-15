@@ -155,6 +155,28 @@ func TestCLIStatus(t *testing.T) {
 	}
 }
 
+func TestCLIMetrics(t *testing.T) {
+	url := testServer(t)
+	mustRun(t, url, "metric data", "put", "-")
+	out := mustRun(t, url, "", "metrics")
+	for _, want := range []string{"received   11 B", "/objects  POST    201   1", "ROUTE     REQUESTS  AVG"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("metrics lack %q:\n%s", want, out)
+		}
+	}
+	if raw := mustRun(t, url, "", "metrics", "--raw"); !strings.Contains(raw, "# TYPE cas_http_requests_total counter") {
+		t.Fatalf("metrics --raw = %s", raw)
+	}
+}
+
+func TestParseMetrics(t *testing.T) {
+	got := parseMetrics("# HELP x\nup 1\na{b=\"c\\\"d\",e=\"f\"} 2.5\nbroken{x=\"y 3\n")
+	if len(got) != 2 || got[0].name != "up" || got[0].value != 1 ||
+		got[1].labels["b"] != `c"d` || got[1].labels["e"] != "f" || got[1].value != 2.5 {
+		t.Fatalf("parseMetrics = %+v", got)
+	}
+}
+
 func TestHumanBytes(t *testing.T) {
 	for n, want := range map[int64]string{0: "0 B", 1023: "1023 B", 1024: "1.0 KiB", 16 << 10: "16.0 KiB", 3 << 30: "3.0 GiB"} {
 		if got := humanBytes(n); got != want {

@@ -61,11 +61,18 @@ func storeOf(r *http.Request) *Store { return accessOf(r).store }
 //	                        X-Backup-Token answers the next since; 410 when
 //	                        the token is too old (take a full backup)
 //	GET    /status          version, uptime, the namespace's counts       STATUS
+//	GET    /metrics         Prometheus metrics of the namespace and the   STATUS
+//	                        instance (all namespaces: MetricsHandler)
 //	GET    /healthz         liveness, no key
 func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 	mux := http.NewServeMux()
 	handle := func(pattern string, perm Permission, h http.HandlerFunc) {
+		_, route, _ := strings.Cut(pattern, " ")
+		route = strings.Replace(route, "...}", "}", 1) // the metrics' route label
 		mux.HandleFunc(pattern, func(w http.ResponseWriter, r *http.Request) {
+			if rec, ok := w.(*statusRecorder); ok {
+				rec.route = route
+			}
 			if !accessOf(r).perms[perm] {
 				http.Error(w, "forbidden", http.StatusForbidden)
 				return
@@ -250,13 +257,21 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 			UptimeSeconds: int64(time.Since(started).Seconds()), Namespace: ns})
 	})
 
+	handle("GET /metrics", PermStatus, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		auth.WriteMetrics(w, accessOf(r).namespace)
+	})
+
 	root := http.NewServeMux()
 	root.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		if rec, ok := w.(*statusRecorder); ok {
+			rec.route = "/healthz"
+		}
 		w.WriteHeader(http.StatusOK)
 		_, _ = io.WriteString(w, "ok")
 	})
 	root.Handle("/", withAuth(mux, auth))
-	return withLogging(root, log)
+	return withLogging(root, log, auth.metrics())
 }
 
 // labelError answers err (nil: nothing) as 404, 400 or 500 and reports
@@ -304,17 +319,29 @@ func withAuth(next http.Handler, auth *Auth) http.Handler {
 	})
 }
 
-// withLogging records method, path, namespace, status and latency for each
-// request.
-func withLogging(next http.Handler, log *slog.Logger) http.Handler {
+// withLogging logs method, path, namespace, status and latency for each
+// request and adds it to the request metrics m.
+func withLogging(next http.Handler, log *slog.Logger, m *requestMetrics) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
+		m.inFlight.Add(1)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		body := &countingReader{r: r.Body}
+		r.Body = body
+		// Deferred: a handler may abort with panic(http.ErrAbortHandler).
+		defer func() {
+			m.inFlight.Add(-1)
+			dur := time.Since(start)
+			route := rec.route
+			if route == "" {
+				route = "other"
+			}
+			m.observe(rec.namespace, route, r.Method, rec.status, body.n, rec.written, dur)
+			log.Info("request",
+				"method", r.Method, "path", r.URL.Path, "namespace", rec.namespace,
+				"status", rec.status, "dur", dur.String(), "dur_ms", dur.Milliseconds())
+		}()
 		next.ServeHTTP(rec, r)
-		dur := time.Since(start)
-		log.Info("request",
-			"method", r.Method, "path", r.URL.Path, "namespace", rec.namespace,
-			"status", rec.status, "dur", dur.String(), "dur_ms", dur.Milliseconds())
 	})
 }
 
@@ -322,9 +349,41 @@ type statusRecorder struct {
 	http.ResponseWriter
 	status    int
 	namespace string
+	route     string // the route pattern's path, set by the handler
+	written   int64
 }
 
 func (s *statusRecorder) WriteHeader(code int) {
 	s.status = code
 	s.ResponseWriter.WriteHeader(code)
 }
+
+func (s *statusRecorder) Write(b []byte) (int, error) {
+	n, err := s.ResponseWriter.Write(b)
+	s.written += int64(n)
+	return n, err
+}
+
+// ReadFrom keeps the ResponseWriter's sendfile path for file bodies.
+func (s *statusRecorder) ReadFrom(r io.Reader) (int64, error) {
+	n, err := io.Copy(s.ResponseWriter, r)
+	s.written += n
+	return n, err
+}
+
+// Unwrap lets http.ResponseController reach the ResponseWriter.
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
+// countingReader counts the bytes read from a request body.
+type countingReader struct {
+	r io.ReadCloser
+	n int64
+}
+
+func (c *countingReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	c.n += int64(n)
+	return n, err
+}
+
+func (c *countingReader) Close() error { return c.r.Close() }

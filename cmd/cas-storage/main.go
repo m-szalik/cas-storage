@@ -27,6 +27,9 @@ func main() {
 
 	root := goutils.Env("STORAGE_DIR", "/data")
 	addr := goutils.Env("LISTEN_ADDR", ":8080")
+	// GET /metrics of every namespace, without a key, for Prometheus; off
+	// when empty. Never expose it outside the cluster.
+	metricsAddr := goutils.Env("METRICS_ADDR", "")
 	// DELETE /objects/{hash} only where objects are pruned; by default every
 	// object is kept.
 	allowDelete := goutils.Env("STORAGE_ALLOW_DELETE", false)
@@ -119,11 +122,26 @@ func main() {
 		}
 	}()
 
+	var metricsSrv *http.Server
+	if metricsAddr != "" {
+		metricsSrv = &http.Server{Addr: metricsAddr, Handler: cas.MetricsHandler(auth), ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			log.Info("metrics listening", "addr", metricsAddr)
+			if err := metricsSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				log.Error("serve metrics", "err", err)
+				os.Exit(1)
+			}
+		}()
+	}
+
 	<-ctx.Done()
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Error("shutdown", "err", err)
+	}
+	if metricsSrv != nil {
+		_ = metricsSrv.Shutdown(shutdownCtx)
 	}
 	if err := auth.Close(); err != nil {
 		log.Error("close stores", "err", err)

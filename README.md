@@ -31,6 +31,7 @@ before; every route works on the key's namespace only.
 | `GET` | `/objects?label=k=v&label=k2` | `READ` | `200 {"hashes":[...]}`, sorted: objects carrying every given label (`label=k` matches any value); at least one `label` required |
 | `GET` | `/backup?since=<token>&blobs=false` | `BACKUP` | tar stream of the namespace: full, or incremental since the token of an earlier backup (see [Backup](#backup)); `X-Backup-Token` is the next `since`; `410` for a token too old |
 | `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size, change log, last orphan collection, volume, settings |
+| `GET` | `/metrics` | `STATUS` | Prometheus text: the namespace's and the instance-wide metrics (all namespaces without a key on `METRICS_ADDR`) |
 | `GET` | `/healthz` | none | liveness |
 
 Labels: key `^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$` (may contain `/`), value
@@ -132,6 +133,7 @@ A Range read of a compressed object decompresses from its beginning.
 | `LISTEN_ADDR` | `:8080` | HTTP address |
 | `STORAGE_ALLOW_DELETE` | `false` | enable `DELETE /objects/{hash}` |
 | `STORAGE_COMPRESS` | `false` | gzip text objects |
+| `METRICS_ADDR` | empty (off) | address serving `GET /metrics` of every namespace without a key, for Prometheus (e.g. `:9090`; keep it inside the cluster) |
 
 The config file:
 
@@ -189,6 +191,7 @@ err = c.DeleteLabel(ctx, hash, "kind")
 hashes, err := c.FindByLabels(ctx, map[string]string{"kind": "pdf", "source": ""}) // "" = any value
 
 st, err := c.Status(ctx)                    // needs STATUS
+text, err := c.Metrics(ctx)                 // Prometheus text, needs STATUS
 tar, token, err := c.Backup(ctx, "", true)  // full; pass token as since for the next, incremental one
 res, err := c.Restore(ctx, tar, "")         // previous token, or "" (refuses a broken chain)
 ```
@@ -217,6 +220,7 @@ token=$(cascli backup -o full.tar)                         # prints the token
 token=$(cascli backup --since "$token" -o inc-1.tar)       # incremental
 cascli restore full.tar inc-1.tar                          # into the key's namespace
 cascli status                                              # or --json
+cascli metrics                                             # tables; --raw: Prometheus text
 ```
 
 Errors exit with 2 (and `exists` with 1 for an absent object).
@@ -293,7 +297,7 @@ made public in the package settings.
 
 One replica on one volume (no HA), static API keys only (no TLS: terminate it
 in front), no encryption at rest, no listing beyond the label search, no
-metrics, no scrubbing of stored hashes.
+scrubbing of stored hashes.
 
 ## License
 

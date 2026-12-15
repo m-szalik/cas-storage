@@ -455,3 +455,22 @@ func (c *Client) Status(ctx context.Context) (cas.Status, error) {
 	}
 	return st, nil
 }
+
+// Metrics answers the Prometheus text of the key's namespace and the
+// instance-wide metrics (needs STATUS).
+func (c *Client) Metrics(ctx context.Context) (string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/metrics", nil)
+	if err != nil {
+		return "", err
+	}
+	resp, err := c.do(req)
+	if err != nil {
+		return "", err
+	}
+	defer goutils.CloseQuietly(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("storage: metrics: %s", resp.Status)
+	}
+	b, err := io.ReadAll(resp.Body)
+	return string(b), err
+}

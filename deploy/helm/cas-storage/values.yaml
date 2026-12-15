@@ -14,6 +14,15 @@ allowDelete: false
 # Store text objects gzipped (STORAGE_COMPRESS).
 compress: false
 
+# Prometheus metrics of all namespaces, without an API key, on their own port
+# (METRICS_ADDR), added to the Service as "metrics" with the usual
+# prometheus.io pod annotations. Keep the port inside the cluster.
+# (GET /metrics on the API port needs a key with STATUS and shows its
+# namespace only.)
+metrics:
+  enabled: false
+  port: 9090
+
 # The config.yaml (namespaces and API keys), stored in a Secret. With no keys
 # the service starts but answers 401 to everything except /healthz. Example:
 #

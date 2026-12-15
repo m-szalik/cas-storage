@@ -357,7 +357,28 @@ func newRootCmd(baseURL, apiKey string, in io.Reader, out io.Writer) *cobra.Comm
 	}
 	status.Flags().BoolVar(&statusJSON, "json", false, "print the JSON answered by the server")
 
-	root.AddCommand(put, get, exists, del, labels, label, find, backup, restore, status)
+	var metricsRaw bool
+	metrics := &cobra.Command{
+		Use:   "metrics",
+		Short: "Print the request metrics of the key's namespace as tables (--raw: Prometheus text)",
+		Long: "Print the request metrics of the key's namespace and the instance: totals, counts by\n" +
+			"route, method and code, latency by route. --raw prints the Prometheus text. Needs STATUS.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			text, err := cl().Metrics(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if metricsRaw {
+				_, err = io.WriteString(cmd.OutOrStdout(), text)
+				return err
+			}
+			return printMetricsSummary(cmd.OutOrStdout(), text)
+		},
+	}
+	metrics.Flags().BoolVar(&metricsRaw, "raw", false, "print the Prometheus text format")
+
+	root.AddCommand(put, get, exists, del, labels, label, find, backup, restore, status, metrics)
 	return root
 }
 

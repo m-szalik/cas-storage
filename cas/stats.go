@@ -120,6 +120,12 @@ type Status struct {
 // Status answers the store's status; namespace and allowDelete come from
 // the caller, which knows them.
 func (s *Store) Status(namespace string, allowDelete bool) (NamespaceStatus, error) {
+	return s.status(namespace, allowDelete, true)
+}
+
+// status is Status; without walk it leaves out what needs a walk over a
+// bucket (labelled objects, change-log entries).
+func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatus, error) {
 	var st NamespaceStatus
 	st.Namespace = namespace
 	s.counts.mu.Lock()
@@ -137,9 +143,11 @@ func (s *Store) Status(namespace string, allowDelete bool) (NamespaceStatus, err
 
 	err := s.db.View(func(tx *bolt.Tx) error {
 		st.DatabaseBytes = tx.Size()
-		st.Objects.Labelled = int64(tx.Bucket(labelsBucket).Stats().KeyN)
 		log := tx.Bucket(logBucket)
-		st.ChangeLog.Entries = int64(log.Stats().KeyN)
+		if walk {
+			st.Objects.Labelled = int64(tx.Bucket(labelsBucket).Stats().KeyN)
+			st.ChangeLog.Entries = int64(log.Stats().KeyN)
+		}
 		if _, v := log.Cursor().First(); v != nil {
 			if _, at, _, ok := logEntry(v); ok {
 				st.ChangeLog.Oldest = &at

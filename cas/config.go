@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sync"
 
 	"gopkg.in/yaml.v3"
 )
@@ -66,6 +67,9 @@ type Auth struct {
 	// Namespaces holds the open store of every configured namespace.
 	Namespaces map[string]*Store
 	keys       map[[sha256.Size]byte]*access
+
+	metricsOnce sync.Once
+	reqMetrics  *requestMetrics
 }
 
 // access is what one API key grants.
