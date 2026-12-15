@@ -30,6 +30,7 @@ before; every route works on the key's namespace only.
 | `DELETE` | `/objects/{hash}/labels/{key}` | `LABEL` | removes the label; `204` (also when it was not set); `404` if absent |
 | `GET` | `/objects?label=k=v&label=k2` | `READ` | `200 {"hashes":[...]}`, sorted: objects carrying every given label (`label=k` matches any value); at least one `label` required |
 | `GET` | `/backup?since=<token>&blobs=false` | `BACKUP` | tar stream of the namespace: full, or incremental since the token of an earlier backup (see [Backup](#backup)); `X-Backup-Token` is the next `since`; `410` for a token too old |
+| `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size, change log, last orphan collection, volume, settings |
 | `GET` | `/healthz` | none | liveness |
 
 Labels: key `^[A-Za-z0-9][A-Za-z0-9._/-]{0,62}$` (may contain `/`), value
@@ -155,7 +156,7 @@ keys:
 1. Namespace names match `^[a-z0-9][a-z0-9_-]{0,62}$`; two namespaces may not
    share a path.
 2. Keys are unique, at least 16 characters, name an existing namespace and at
-   least one of `READ`, `CREATE`, `DELETE`, `LABEL`, `BACKUP`.
+   least one of `READ`, `CREATE`, `DELETE`, `LABEL`, `BACKUP`, `STATUS`.
 3. A malformed or invalid file stops the start. A missing file, or one with no
    keys, is logged as a warning and every request gets `401`.
 4. Keys are never logged; the request log names the namespace.
@@ -187,6 +188,7 @@ labels, err := c.Labels(ctx, hash)        // map[kind:pdf]
 err = c.DeleteLabel(ctx, hash, "kind")
 hashes, err := c.FindByLabels(ctx, map[string]string{"kind": "pdf", "source": ""}) // "" = any value
 
+st, err := c.Status(ctx)                    // needs STATUS
 tar, token, err := c.Backup(ctx, "", true)  // full; pass token as since for the next, incremental one
 res, err := c.Restore(ctx, tar, "")         // previous token, or "" (refuses a broken chain)
 ```
@@ -214,6 +216,7 @@ cascli delete "$hash" --unused-before 24h # or an RFC 3339 time
 token=$(cascli backup -o full.tar)                         # prints the token
 token=$(cascli backup --since "$token" -o inc-1.tar)       # incremental
 cascli restore full.tar inc-1.tar                          # into the key's namespace
+cascli status                                              # or --json
 ```
 
 Errors exit with 2 (and `exists` with 1 for an absent object).

@@ -433,3 +433,25 @@ func (c *Client) replaceLabels(ctx context.Context, hash string, want map[string
 	}
 	return nil
 }
+
+// Status answers the server's version and uptime and the status of the
+// key's namespace (needs STATUS).
+func (c *Client) Status(ctx context.Context) (cas.Status, error) {
+	var st cas.Status
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/status", nil)
+	if err != nil {
+		return st, err
+	}
+	resp, err := c.do(req)
+	if err != nil {
+		return st, err
+	}
+	defer goutils.CloseQuietly(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		return st, fmt.Errorf("storage: status: %s", resp.Status)
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&st); err != nil {
+		return st, fmt.Errorf("storage: decode status: %w", err)
+	}
+	return st, nil
+}

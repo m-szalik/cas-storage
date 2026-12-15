@@ -60,6 +60,7 @@ func storeOf(r *http.Request) *Store { return accessOf(r).store }
 //	                        tar stream: full, or incremental since a token;
 //	                        X-Backup-Token answers the next since; 410 when
 //	                        the token is too old (take a full backup)
+//	GET    /status          version, uptime, the namespace's counts       STATUS
 //	GET    /healthz         liveness, no key
 func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 	mux := http.NewServeMux()
@@ -235,6 +236,18 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 			panic(http.ErrAbortHandler)
 		}
 		log.Info("backup written", "namespace", accessOf(r).namespace, "since", q.Get("since"), "token", b.Token())
+	})
+
+	handle("GET /status", PermStatus, func(w http.ResponseWriter, r *http.Request) {
+		acc := accessOf(r)
+		ns, err := acc.store.Status(acc.namespace, allowDelete)
+		if err != nil {
+			log.Error("status", "namespace", acc.namespace, "err", err)
+			http.Error(w, "status failed", http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, Status{Version: Version, Started: started,
+			UptimeSeconds: int64(time.Since(started).Seconds()), Namespace: ns})
 	})
 
 	root := http.NewServeMux()

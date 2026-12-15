@@ -18,8 +18,12 @@ import (
 	"github.com/m-szalik/cas-storage/cas"
 )
 
+// version is set at build time (-ldflags "-X main.version=...").
+var version = "dev"
+
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	cas.Version = version
 
 	root := goutils.Env("STORAGE_DIR", "/data")
 	addr := goutils.Env("LISTEN_ADDR", ":8080")
@@ -107,7 +111,7 @@ func main() {
 	}
 
 	go func() {
-		log.Info("cas-storage listening", "addr", addr, "dir", root, "config", cfgPath,
+		log.Info("cas-storage listening", "version", version, "addr", addr, "dir", root, "config", cfgPath,
 			"namespaces", len(auth.Namespaces), "allow_delete", allowDelete, "compress", compress)
 		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Error("serve", "err", err)

@@ -12,7 +12,7 @@ info:
     `X-API-Key: <key>` or `Authorization: Bearer <key>`. A key belongs to one
     namespace, a fully separate store: an object or label of one namespace
     does not exist for the keys of another. A key grants some of the
-    permissions `READ`, `CREATE`, `DELETE`, `LABEL` and `BACKUP`; each operation names
+    permissions `READ`, `CREATE`, `DELETE`, `LABEL`, `BACKUP` and `STATUS`; each operation names
     the one it needs. A missing or unknown key gets `401`, a key without the
     permission `403`.
 
@@ -34,6 +34,8 @@ tags:
     description: key=value labels on objects, and search by label.
   - name: backup
     description: Full and incremental backups of a namespace.
+  - name: status
+    description: Status and metrics.
   - name: health
     description: Liveness, without an API key.
 
@@ -391,6 +393,30 @@ paths:
         "500":
           $ref: "#/components/responses/InternalError"
 
+  /status:
+    get:
+      tags: [status]
+      operationId: status
+      summary: Server and namespace status
+      description: |
+        The server's version and uptime and the key's namespace: object
+        counts and bytes (inline and as files), the database size, the change
+        log, the last orphan collection, the volume and the settings.
+        Permission `STATUS`.
+      responses:
+        "200":
+          description: The status.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Status"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
   /healthz:
     get:
       tags: [health]
@@ -497,6 +523,115 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Hash"
+
+    Usage:
+      type: object
+      required: [count, stored_bytes]
+      properties:
+        count:
+          type: integer
+          format: int64
+        stored_bytes:
+          type: integer
+          format: int64
+    Status:
+      type: object
+      required: [version, started, uptime_seconds, namespace]
+      properties:
+        version:
+          type: string
+        started:
+          type: string
+          format: date-time
+        uptime_seconds:
+          type: integer
+          format: int64
+        namespace:
+          type: object
+          required: [namespace, objects, database_bytes, change_log, orphans, settings]
+          properties:
+            namespace:
+              type: string
+            objects:
+              type: object
+              required: [count, bytes, stored_bytes, inline, files, gzip, labelled]
+              properties:
+                count:
+                  type: integer
+                  format: int64
+                bytes:
+                  type: integer
+                  format: int64
+                  description: Uncompressed bytes of all objects.
+                stored_bytes:
+                  type: integer
+                  format: int64
+                  description: Bytes as stored (gzipped objects counted compressed).
+                inline:
+                  $ref: "#/components/schemas/Usage"
+                files:
+                  $ref: "#/components/schemas/Usage"
+                gzip:
+                  type: integer
+                  format: int64
+                labelled:
+                  type: integer
+                  format: int64
+            database_bytes:
+              type: integer
+              format: int64
+              description: Size of the catalog database (`store.db`).
+            change_log:
+              type: object
+              required: [entries, token]
+              properties:
+                entries:
+                  type: integer
+                  format: int64
+                oldest:
+                  type: string
+                  format: date-time
+                token:
+                  type: string
+                  description: The token a full backup would answer now.
+            orphans:
+              type: object
+              required: [removed, freed_bytes]
+              properties:
+                last_run:
+                  type: string
+                  format: date-time
+                  description: Absent when the last shutdown was clean (no collection).
+                removed:
+                  type: integer
+                  format: int64
+                freed_bytes:
+                  type: integer
+                  format: int64
+            volume:
+              type: object
+              required: [total_bytes, free_bytes]
+              properties:
+                total_bytes:
+                  type: integer
+                  format: int64
+                free_bytes:
+                  type: integer
+                  format: int64
+            settings:
+              type: object
+              required: [compress, allow_delete, inline_max_size, max_upload_size]
+              properties:
+                compress:
+                  type: boolean
+                allow_delete:
+                  type: boolean
+                inline_max_size:
+                  type: integer
+                  format: int64
+                max_upload_size:
+                  type: integer
+                  format: int64
 
   responses:
     BadRequest:

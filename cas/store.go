@@ -37,6 +37,7 @@ var (
 // uploads are kept under a local root directory (a PV mount).
 type Store struct {
 	blobs  Backend
+	root   string
 	tmpDir string
 	// Compress stores new text, XML, HTML and JSON objects gzipped (see
 	// compress.go). Objects already gzipped are read either way.
@@ -59,6 +60,8 @@ type Store struct {
 	// dirty: a blob may have been left behind (a failed removal); the store
 	// is then not marked clean at Close, so the next start collects it.
 	dirty atomic.Bool
+	// counts are the object counts for /status and /metrics.
+	counts counts
 }
 
 // ObjectInfo describes a stored object.
@@ -86,7 +89,7 @@ func Open(root string) (*Store, error) {
 // without a catalog yet (from an earlier version) gets one first, from the
 // blobs. Close it to release its database.
 func New(root string, blobs Backend) (*Store, error) {
-	s := &Store{blobs: blobs, tmpDir: filepath.Join(root, "tmp")}
+	s := &Store{blobs: blobs, root: root, tmpDir: filepath.Join(root, "tmp")}
 	if err := mkdirAll(s.tmpDir); err != nil {
 		return nil, fmt.Errorf("cas: mkdir %s: %w", s.tmpDir, err)
 	}
@@ -103,6 +106,9 @@ func New(root string, blobs Backend) (*Store, error) {
 	err := s.buildCatalog()
 	if err == nil {
 		err = s.importLabelFiles(filepath.Join(root, "labels"))
+	}
+	if err == nil {
+		err = s.countObjects()
 	}
 	if err != nil {
 		_ = s.db.Close()
@@ -184,6 +190,7 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 		if err != nil {
 			return "", 0, false, fmt.Errorf("cas: catalog: %w", err)
 		}
+		s.counts.apply(nil, &rec)
 		return hash, size, false, nil
 	}
 	rec := record{loc: locLocal, gzip: b.Gzip, size: size, stored: size, mtime: now}
@@ -209,6 +216,7 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 		s.dirty.Store(true)
 		return "", 0, false, fmt.Errorf("cas: catalog: %w", err)
 	}
+	s.counts.apply(nil, &rec)
 	return hash, size, false, nil
 }
 
@@ -324,6 +332,7 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 	if err != nil {
 		return 0, false, err
 	}
+	s.counts.apply(&rec, nil)
 	if rec.loc == locInline {
 		return rec.size, true, nil
 	}

@@ -8,7 +8,7 @@ RUN go mod download
 COPY . .
 ARG VER=dev
 ARG TARGETOS TARGETARCH
-RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w" -o /out/cas-storage ./cmd/cas-storage
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags="-s -w -X main.version=$VER" -o /out/cas-storage ./cmd/cas-storage
 
 FROM gcr.io/distroless/static:nonroot
 ARG VER=dev

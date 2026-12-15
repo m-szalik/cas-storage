@@ -21,7 +21,7 @@ func testServer(t *testing.T) string {
 	auth, err := cas.Config{
 		Namespaces: map[string]cas.NamespaceConfig{"t": {}},
 		Keys: []cas.KeyConfig{{Key: testKey, Namespace: "t",
-			Permissions: []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermDelete, cas.PermLabel, cas.PermBackup}}},
+			Permissions: []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermDelete, cas.PermLabel, cas.PermBackup, cas.PermStatus}}},
 	}.Open(t.TempDir(), false)
 	if err != nil {
 		t.Fatal(err)
@@ -138,6 +138,28 @@ func TestCLIBackupRestore(t *testing.T) {
 	}
 	if _, err := os.Stat(full + ".part"); !os.IsNotExist(err) {
 		t.Fatal("temp file left")
+	}
+}
+
+func TestCLIStatus(t *testing.T) {
+	url := testServer(t)
+	mustRun(t, url, "status data", "put", "-")
+	out := mustRun(t, url, "", "status")
+	for _, want := range []string{"namespace   t", "objects     1 (11 B)", "  inline    1 (11 B)", "inline_max_size=16.0 KiB"} {
+		if !strings.Contains(out, want) {
+			t.Fatalf("status lacks %q:\n%s", want, out)
+		}
+	}
+	if out := mustRun(t, url, "", "status", "--json"); !strings.Contains(out, `"count": 1`) {
+		t.Fatalf("status --json = %s", out)
+	}
+}
+
+func TestHumanBytes(t *testing.T) {
+	for n, want := range map[int64]string{0: "0 B", 1023: "1023 B", 1024: "1.0 KiB", 16 << 10: "16.0 KiB", 3 << 30: "3.0 GiB"} {
+		if got := humanBytes(n); got != want {
+			t.Errorf("humanBytes(%d) = %q, want %q", n, got, want)
+		}
 	}
 }
 

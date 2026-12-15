@@ -176,11 +176,13 @@ func (s *Store) swapToCompressed(hash, tmp string) (int64, error) {
 	if err := s.blobs.Import(tmp, Blob{Hash: hash, Gzip: true}, rec.mtime); err != nil {
 		return 0, err
 	}
+	old := rec
 	rec.gzip, rec.stored = true, fi.Size()
 	if err := s.db.Batch(func(tx *bolt.Tx) error { return putRecord(tx, hash, rec) }); err != nil {
 		s.dirty.Store(true) // the gzip blob is an orphan now
 		return 0, err
 	}
+	s.counts.apply(&old, &rec)
 	if err := s.blobs.Remove(Blob{Hash: hash}); err != nil && !errors.Is(err, ErrNotFound) {
 		s.dirty.Store(true)
 	}

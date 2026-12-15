@@ -1,0 +1,157 @@
+package cas
+
+import (
+	"context"
+	"strconv"
+	"sync"
+	"time"
+
+	bolt "go.etcd.io/bbolt"
+)
+
+// Version is the server's version, shown by /status and /metrics.
+var Version = "dev"
+
+// started is when the process started.
+var started = time.Now()
+
+// counts are a store's object counts: built by one catalog walk at start
+// and updated with every committed change of a record.
+type counts struct {
+	mu                           sync.Mutex
+	objects, bytes               int64 // all objects, uncompressed bytes
+	inline, inlineStored         int64
+	files, filesStored           int64
+	gzip                         int64
+	orphanRun                    time.Time
+	orphansRemoved, orphansFreed int64
+}
+
+// apply moves the counts from old (nil: a new object) to new (nil: a
+// deleted one).
+func (c *counts) apply(old, new *record) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.add(old, -1)
+	c.add(new, 1)
+}
+
+func (c *counts) add(r *record, sign int64) {
+	if r == nil {
+		return
+	}
+	c.objects += sign
+	c.bytes += sign * r.size
+	if r.loc == locInline {
+		c.inline += sign
+		c.inlineStored += sign * r.stored
+	} else {
+		c.files += sign
+		c.filesStored += sign * r.stored
+	}
+	if r.gzip {
+		c.gzip += sign
+	}
+}
+
+// countObjects builds the counts from the catalog.
+func (s *Store) countObjects() error {
+	return s.walkRecords(context.Background(), func(_ string, r record) error {
+		s.counts.add(&r, 1)
+		return nil
+	})
+}
+
+// NamespaceStatus is what /status tells about the key's namespace.
+type NamespaceStatus struct {
+	Namespace string `json:"namespace"`
+	Objects   struct {
+		Count       int64 `json:"count"`
+		Bytes       int64 `json:"bytes"`        // uncompressed
+		StoredBytes int64 `json:"stored_bytes"` // as stored (gzip counted compressed)
+		Inline      Usage `json:"inline"`       // kept in the catalog database
+		Files       Usage `json:"files"`        // kept as blobs of the provider
+		Gzip        int64 `json:"gzip"`
+		Labelled    int64 `json:"labelled"`
+	} `json:"objects"`
+	DatabaseBytes int64 `json:"database_bytes"`
+	ChangeLog     struct {
+		Entries int64      `json:"entries"`
+		Oldest  *time.Time `json:"oldest,omitempty"`
+		Token   string     `json:"token"` // the token a full backup would answer now
+	} `json:"change_log"`
+	Orphans struct {
+		LastRun    *time.Time `json:"last_run,omitempty"` // only after an unclean shutdown
+		Removed    int64      `json:"removed"`
+		FreedBytes int64      `json:"freed_bytes"`
+	} `json:"orphans"`
+	Volume   *Volume  `json:"volume,omitempty"` // nil where the platform cannot tell
+	Settings Settings `json:"settings"`
+}
+
+// Usage is a number of objects and the bytes they take as stored.
+type Usage struct {
+	Count       int64 `json:"count"`
+	StoredBytes int64 `json:"stored_bytes"`
+}
+
+// Volume is the file system holding the namespace's root.
+type Volume struct {
+	TotalBytes int64 `json:"total_bytes"`
+	FreeBytes  int64 `json:"free_bytes"` // available to the server
+}
+
+// Settings are the namespace's limits and switches.
+type Settings struct {
+	Compress      bool  `json:"compress"`
+	AllowDelete   bool  `json:"allow_delete"`
+	InlineMaxSize int64 `json:"inline_max_size"`
+	MaxUploadSize int64 `json:"max_upload_size"`
+}
+
+// Status is the JSON answered by GET /status.
+type Status struct {
+	Version       string          `json:"version"`
+	Started       time.Time       `json:"started"`
+	UptimeSeconds int64           `json:"uptime_seconds"`
+	Namespace     NamespaceStatus `json:"namespace"`
+}
+
+// Status answers the store's status; namespace and allowDelete come from
+// the caller, which knows them.
+func (s *Store) Status(namespace string, allowDelete bool) (NamespaceStatus, error) {
+	var st NamespaceStatus
+	st.Namespace = namespace
+	s.counts.mu.Lock()
+	c := &s.counts
+	st.Objects.Count, st.Objects.Bytes, st.Objects.Gzip = c.objects, c.bytes, c.gzip
+	st.Objects.Inline = Usage{c.inline, c.inlineStored}
+	st.Objects.Files = Usage{c.files, c.filesStored}
+	st.Objects.StoredBytes = c.inlineStored + c.filesStored
+	if !c.orphanRun.IsZero() {
+		t := c.orphanRun
+		st.Orphans.LastRun = &t
+	}
+	st.Orphans.Removed, st.Orphans.FreedBytes = c.orphansRemoved, c.orphansFreed
+	s.counts.mu.Unlock()
+
+	err := s.db.View(func(tx *bolt.Tx) error {
+		st.DatabaseBytes = tx.Size()
+		st.Objects.Labelled = int64(tx.Bucket(labelsBucket).Stats().KeyN)
+		log := tx.Bucket(logBucket)
+		st.ChangeLog.Entries = int64(log.Stats().KeyN)
+		if _, v := log.Cursor().First(); v != nil {
+			if _, at, _, ok := logEntry(v); ok {
+				st.ChangeLog.Oldest = &at
+			}
+		}
+		st.ChangeLog.Token = string(tx.Bucket(metaBucket).Get(metaID)) + "-" + strconv.FormatUint(log.Sequence(), 10)
+		return nil
+	})
+	if total, free, ok := volumeOf(s.root); ok {
+		st.Volume = &Volume{TotalBytes: total, FreeBytes: free}
+	}
+	st.Settings = Settings{Compress: s.Compress, AllowDelete: allowDelete,
+		InlineMaxSize: s.InlineMaxSize, MaxUploadSize: s.MaxUploadSize}
+	return st, err
+}

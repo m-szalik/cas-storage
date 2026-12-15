@@ -345,6 +345,11 @@ func (s *Store) CollectOrphans(ctx context.Context, log *slog.Logger) error {
 		return nil
 	})
 	log.Info("orphan blobs collected", "removed", removed, "freed_bytes", freed, "dur", time.Since(start).String())
+	s.counts.mu.Lock()
+	s.counts.orphanRun = time.Now()
+	s.counts.orphansRemoved += int64(removed)
+	s.counts.orphansFreed += freed
+	s.counts.mu.Unlock()
 	return err
 }
 

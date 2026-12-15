@@ -125,10 +125,12 @@ func (s *Store) moveInline(hash string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+	old := rec
 	rec.loc, rec.stored = locInline, int64(len(data))
 	if err := s.db.Batch(func(tx *bolt.Tx) error { return putInline(tx, hash, rec, data) }); err != nil {
 		return false, err
 	}
+	s.counts.apply(&old, &rec)
 	if err := s.blobs.Remove(b); err != nil && !errors.Is(err, ErrNotFound) {
 		s.dirty.Store(true)
 	}
@@ -152,9 +154,11 @@ func (s *Store) compressInline(hash string) (int64, error) {
 	if err != nil || z == nil {
 		return 0, err
 	}
+	old := rec
 	rec.gzip, rec.stored = true, int64(len(z))
 	if err := s.db.Batch(func(tx *bolt.Tx) error { return putInline(tx, hash, rec, z) }); err != nil {
 		return 0, err
 	}
+	s.counts.apply(&old, &rec)
 	return rec.stored, nil
 }

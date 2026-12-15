@@ -7,6 +7,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -335,7 +336,28 @@ func newRootCmd(baseURL, apiKey string, in io.Reader, out io.Writer) *cobra.Comm
 		},
 	}
 
-	root.AddCommand(put, get, exists, del, labels, label, find, backup, restore)
+	var statusJSON bool
+	status := &cobra.Command{
+		Use:   "status",
+		Short: "Print the server's version and uptime and the status of the key's namespace",
+		Long:  "Print the server's version and uptime and the status of the key's namespace. Needs STATUS.",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			st, err := cl().Status(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if statusJSON {
+				enc := json.NewEncoder(cmd.OutOrStdout())
+				enc.SetIndent("", "  ")
+				return enc.Encode(st)
+			}
+			return printStatus(cmd.OutOrStdout(), baseURL, st)
+		},
+	}
+	status.Flags().BoolVar(&statusJSON, "json", false, "print the JSON answered by the server")
+
+	root.AddCommand(put, get, exists, del, labels, label, find, backup, restore, status)
 	return root
 }
 
