@@ -251,7 +251,7 @@ func TestStoreOnAnotherBackend(t *testing.T) {
 	plainDoc := bytes.Repeat([]byte("plain text line\n"), 200)
 	h2, _, _, _ := s.Put(bytes.NewReader(plainDoc))
 	old := time.Now().Add(-time.Hour)
-	_ = mem.Touch(Blob{Hash: h2}, old)
+	setPutTime(t, s, h2, old)
 	if err := s.CompressExisting(context.Background(), slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}

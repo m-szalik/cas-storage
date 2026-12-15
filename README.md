@@ -53,21 +53,34 @@ content put in two namespaces is stored twice.
 The blobs go through a storage provider (`cas.Backend`: import, open, stat,
 touch, remove, walk). The only provider today is the file system
 (`cas.FSBackend`, `<root>/objects`); hashing, deduplication, compression,
-labels and locking sit above it in `cas.Store`, so another provider (e.g. S3)
-only has to store bytes. Uploads are staged and labels kept under `<root>`
-whatever the provider.
+the catalog, labels and locking sit above it in `cas.Store`, so another
+provider (e.g. S3) only has to store bytes. Uploads are staged and the
+catalog and labels kept under `<root>` whatever the provider.
 
 1. The body is streamed to `<root>/tmp` while its SHA-256 is computed, then synced.
-2. It is renamed atomically to `<root>/objects/ab/cd/<hash>` (two levels of 2-hex shards).
-3. A put of an object that already exists only refreshes its mtime. `DELETE`
-   compares `unused_before` with that mtime, so a caller that re-puts an
-   object protects it from a concurrent prune.
-4. Leftovers in `tmp/` are removed at start.
-5. Labels live in the bbolt database `<root>/labels.db`: a bucket of the
-   labels by hash and an index bucket (`key\0value\0hash`) that the search
-   scans by prefix. Concurrent label changes share one commit. Label files of
-   the earlier `<root>/labels/ab/cd/<hash>.json` layout are imported at start
-   and removed.
+2. It is renamed atomically to `<root>/objects/ab/cd/<hash>` (two levels of 2-hex shards),
+   then cataloged.
+3. The catalog, in the bbolt database `<root>/store.db`, holds one record per
+   object: where its bytes are, its size, whether it is gzipped and when it
+   was last put. It is the source of truth: an object exists when it has a
+   record. A blob is imported before its record is committed and removed only
+   after its record is gone, so a crash can leave an orphan blob behind, never
+   a record without its blob.
+4. A put of an object that already exists only refreshes its last-put time.
+   `DELETE` compares `unused_before` with that time, so a caller that re-puts
+   an object protects it from a concurrent prune.
+5. Leftovers in `tmp/` are removed at start.
+6. Labels live in the same database: a bucket of the labels by hash and an
+   index bucket (`key\0value\0hash`) that the search scans by prefix.
+   Concurrent changes share one commit.
+
+### Upgrading from a version without the catalog
+
+At the first start the database of earlier versions, `<root>/labels.db`, is
+renamed to `<root>/store.db` and the catalog is built from the files in
+`<root>/objects` (size and last-put time from each file); the server starts
+listening only when that is done. Label files of the even earlier
+`<root>/labels/ab/cd/<hash>.json` layout are imported and removed.
 
 ### Compression
 
@@ -119,7 +132,7 @@ keys:
 
 Objects stored before namespaces existed sit in `<STORAGE_DIR>/objects`; to
 keep serving them, give one namespace `path: <STORAGE_DIR>`. A namespace path
-may not be another namespace's `objects`, `tmp`, `labels` or `labels.db`.
+may not be another namespace's `objects`, `tmp`, `labels`, `labels.db` or `store.db`.
 
 ## Go client
 

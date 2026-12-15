@@ -11,14 +11,13 @@ import (
 	"regexp"
 	"sort"
 	"strings"
-	"time"
 	"unicode/utf8"
 
 	bolt "go.etcd.io/bbolt"
 )
 
 // Labels are a small key=value map per object, kept in the bbolt database
-// <root>/labels.db:
+// <root>/store.db, next to the catalog:
 //
 //	bucket "labels": <hash> -> JSON map of the object's labels
 //	bucket "index":  <key> 0x00 <value> 0x00 <hash> -> empty (for search)
@@ -30,7 +29,8 @@ var ErrInvalidLabel = errors.New("invalid label")
 const (
 	maxLabels     = 64
 	maxLabelValue = 256
-	labelsDBFile  = "labels.db"
+	// labelsDBFile is the database of earlier versions, renamed to dbFile.
+	labelsDBFile = "labels.db"
 )
 
 var (
@@ -74,33 +74,6 @@ func indexPrefix(k, v string) []byte {
 	return b
 }
 
-// openLabels opens (or creates) the label database and imports the label
-// files of the earlier <root>/labels/ab/cd/<hash>.json layout.
-func (s *Store) openLabels(root string) error {
-	db, err := bolt.Open(filepath.Join(root, labelsDBFile), 0o600, &bolt.Options{Timeout: 5 * time.Second})
-	if err != nil {
-		return fmt.Errorf("cas: open labels: %w", err)
-	}
-	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{labelsBucket, indexBucket} {
-			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
-				return err
-			}
-		}
-		return nil
-	})
-	if err == nil {
-		s.db = db
-		err = s.importLabelFiles(filepath.Join(root, "labels"))
-	}
-	if err != nil {
-		_ = db.Close()
-		s.db = nil
-		return fmt.Errorf("cas: labels: %w", err)
-	}
-	return nil
-}
-
 // importLabelFiles moves the labels of the file layout
 // (<dir>/ab/cd/<hash>.json) into the database and removes those files and the
 // directories they leave empty. Invalid files and those of absent objects are
@@ -124,8 +97,8 @@ func (s *Store) importLabelFiles(dir string) error {
 				return nil
 			}
 			files = append(files, p)
-			if !s.exists(hash) {
-				return nil
+			if _, found, err := getRecord(tx, hash); err != nil || !found {
+				return err
 			}
 			b, err := os.ReadFile(p)
 			if err != nil {
@@ -148,14 +121,6 @@ func (s *Store) importLabelFiles(dir string) error {
 		_ = os.Remove(dirs[i]) // only empty ones go
 	}
 	return nil
-}
-
-// Close closes the label database.
-func (s *Store) Close() error {
-	if s.db == nil {
-		return nil
-	}
-	return s.db.Close()
 }
 
 // getLabels answers hash's labels, never nil.
@@ -195,11 +160,6 @@ func putLabels(tx *bolt.Tx, hash string, m map[string]string) error {
 		return err
 	}
 	return tx.Bucket(labelsBucket).Put([]byte(hash), b)
-}
-
-// dropLabels removes all of hash's labels. The caller holds hash's lock.
-func (s *Store) dropLabels(hash string) error {
-	return s.db.Batch(func(tx *bolt.Tx) error { return putLabels(tx, hash, nil) })
 }
 
 // Labels answers the object's labels (empty when it has none).

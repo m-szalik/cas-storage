@@ -131,7 +131,7 @@ func TestCompressExisting(t *testing.T) {
 	xml, _, _, _ := s.Put(bytes.NewReader(xmlDoc))
 	pdf, _, _, _ := s.Put(bytes.NewReader(pdfDoc))
 	old := time.Now().Add(-48 * time.Hour).Truncate(time.Second)
-	_ = os.Chtimes(objectPath(s, xml), old, old)
+	setPutTime(t, s, xml, old)
 
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
 	if err := s.CompressExisting(context.Background(), log); err != nil {

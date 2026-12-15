@@ -13,12 +13,12 @@ import (
 	"time"
 
 	"github.com/m-szalik/goutils"
+	bolt "go.etcd.io/bbolt"
 )
 
 // A compressed object is stored as its gzip blob (Blob.Gzip) in place of the
-// plain one. An object exists in exactly one of the two forms; the id is
-// always the hash of the uncompressed bytes, so clients never see the
-// difference.
+// plain one; its catalog record says which form it is in. The id is always
+// the hash of the uncompressed bytes, so clients never see the difference.
 
 const (
 	// minCompressSize skips objects too small for gzip to pay off.
@@ -93,34 +93,34 @@ func (s *Store) compressFile(in io.ReadSeeker, size int64) (string, error) {
 
 // CompressExisting gzips the plain objects already stored that Put would
 // compress today. It is idempotent and safe to stop at any point: the gzip
-// blob is imported before the plain one is removed, and readers fall back to
-// the other form.
+// blob is imported and cataloged before the plain one is removed (a crash in
+// between leaves the plain one as an orphan).
 func (s *Store) CompressExisting(ctx context.Context, log *slog.Logger) error {
 	start := time.Now()
 	var scanned, compressed int
 	var before, after int64
-	err := s.blobs.Walk(ctx, func(b Blob, info BlobInfo) error {
-		if b.Gzip {
+	err := s.walkRecords(ctx, func(hash string, rec record) error {
+		if rec.gzip || rec.loc != locLocal {
 			return nil
 		}
 		scanned++
-		tmp, err := s.compressBlob(b, info.Size)
+		tmp, err := s.compressBlob(Blob{Hash: hash}, rec.stored)
 		if err != nil {
-			log.Warn("compress object", "hash", b.Hash, "err", err)
+			log.Warn("compress object", "hash", hash, "err", err)
 			return nil
 		}
 		if tmp == "" {
 			return nil
 		}
 		defer func() { _ = os.Remove(tmp) }() // no-op after a successful import
-		gz, err := s.swapToCompressed(b.Hash, tmp, info.ModTime)
+		gz, err := s.swapToCompressed(hash, tmp)
 		if err != nil {
-			log.Warn("compress object", "hash", b.Hash, "err", err)
+			log.Warn("compress object", "hash", hash, "err", err)
 			return nil
 		}
 		if gz > 0 {
 			compressed++
-			before += info.Size
+			before += rec.stored
 			after += gz
 		}
 		if scanned%50000 == 0 {
@@ -150,35 +150,30 @@ func (s *Store) compressBlob(b Blob, size int64) (string, error) {
 }
 
 // swapToCompressed replaces the plain blob of hash with the gzip file tmp,
-// keeping its mtime (Delete's last-put check). It answers the compressed
-// size, or 0 when the plain blob is no longer there to replace.
-func (s *Store) swapToCompressed(hash, tmp string, mtime time.Time) (int64, error) {
+// keeping its last-put time. It answers the compressed size, or 0 when the
+// object is no longer stored plain.
+func (s *Store) swapToCompressed(hash, tmp string) (int64, error) {
 	defer s.lock(hash)()
-	plain, gz := Blob{Hash: hash}, Blob{Hash: hash, Gzip: true}
-	info, err := s.blobs.Stat(plain)
-	if errors.Is(err, ErrNotFound) {
-		return 0, nil
+	rec, found, err := s.record(hash)
+	if err != nil || !found || rec.gzip || rec.loc != locLocal {
+		return 0, err
 	}
+	fi, err := os.Stat(tmp)
 	if err != nil {
 		return 0, err
 	}
-	// A Put since the scan bumped the mtime: keep the newer one.
-	if info.ModTime.After(mtime) {
-		mtime = info.ModTime
-	}
-	// The gzip blob is durable before the plain one goes, so Open always
-	// finds one.
-	if err := s.blobs.Import(tmp, gz, mtime); err != nil {
+	if err := s.blobs.Import(tmp, Blob{Hash: hash, Gzip: true}, rec.mtime); err != nil {
 		return 0, err
 	}
-	if err := s.blobs.Remove(plain); err != nil && !errors.Is(err, ErrNotFound) {
+	rec.gzip, rec.stored = true, fi.Size()
+	if err := s.db.Batch(func(tx *bolt.Tx) error { return putRecord(tx, hash, rec) }); err != nil {
+		s.dirty.Store(true) // the gzip blob is an orphan now
 		return 0, err
 	}
-	gzInfo, err := s.blobs.Stat(gz)
-	if err != nil {
-		return 0, err
+	if err := s.blobs.Remove(Blob{Hash: hash}); err != nil && !errors.Is(err, ErrNotFound) {
+		s.dirty.Store(true)
 	}
-	return gzInfo.Size, nil
+	return rec.stored, nil
 }
 
 // gzipSize reads the uncompressed length from the gzip trailer (ISIZE) of

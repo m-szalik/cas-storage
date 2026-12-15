@@ -3,8 +3,8 @@
 //
 // Objects are immutable: the id of a stored file is the hex SHA-256 of its
 // bytes, so writing identical content twice stores nothing new. It does bump
-// the object's mtime: that is when the object was last put, which Delete
-// checks so an object a new writer just put again is never removed.
+// the object's last-put time: Delete checks it so an object a new writer just
+// put again is never removed.
 package cas
 
 import (
@@ -18,9 +18,9 @@ import (
 	"regexp"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
-	"github.com/m-szalik/goutils"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -31,8 +31,9 @@ var (
 	hashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
-// Store is a content-addressed store. Its blobs live in a Backend; uploads
-// are staged and labels kept under a local root directory (a PV mount).
+// Store is a content-addressed store. Its blobs live in a Backend; the
+// catalog of its objects (see catalog.go), their labels and the staged
+// uploads are kept under a local root directory (a PV mount).
 type Store struct {
 	blobs  Backend
 	tmpDir string
@@ -46,8 +47,14 @@ type Store struct {
 	// stored form or its labels (lock striping: different objects rarely
 	// share a lock, so they do not wait for each other).
 	locks [256]sync.Mutex
-	// db holds the labels (see labels.go).
+	// db holds the catalog and the labels.
 	db *bolt.DB
+	// wasClean: the last run closed the store cleanly (or the catalog was
+	// just built), so the Backend holds no orphan blobs.
+	wasClean bool
+	// dirty: a blob may have been left behind (a failed removal); the store
+	// is then not marked clean at Close, so the next start collects it.
+	dirty atomic.Bool
 }
 
 // ObjectInfo describes a stored object.
@@ -61,7 +68,7 @@ type ObjectInfo struct {
 }
 
 // Open returns a Store keeping its blobs on the file system in
-// <root>/objects. Close it to release its label database.
+// <root>/objects. Close it to release its database.
 func Open(root string) (*Store, error) {
 	blobs, err := NewFSBackend(filepath.Join(root, "objects"))
 	if err != nil {
@@ -71,8 +78,9 @@ func Open(root string) (*Store, error) {
 }
 
 // New returns a Store keeping its blobs in blobs, and its staged uploads
-// (<root>/tmp) and labels (<root>/labels.db) under root. Close it to release
-// its label database.
+// (<root>/tmp), catalog and labels (<root>/store.db) under root. A store
+// without a catalog yet (from an earlier version) gets one first, from the
+// blobs. Close it to release its database.
 func New(root string, blobs Backend) (*Store, error) {
 	s := &Store{blobs: blobs, tmpDir: filepath.Join(root, "tmp")}
 	if err := mkdirAll(s.tmpDir); err != nil {
@@ -85,7 +93,15 @@ func New(root string, blobs Backend) (*Store, error) {
 			_ = os.Remove(filepath.Join(s.tmpDir, e.Name()))
 		}
 	}
-	if err := s.openLabels(root); err != nil {
+	if err := s.openDB(root); err != nil {
+		return nil, err
+	}
+	err := s.buildCatalog()
+	if err == nil {
+		err = s.importLabelFiles(filepath.Join(root, "labels"))
+	}
+	if err != nil {
+		_ = s.db.Close()
 		return nil, err
 	}
 	return s, nil
@@ -103,8 +119,8 @@ func (s *Store) lock(hash string) func() {
 func ValidHash(h string) bool { return hashRe.MatchString(h) }
 
 // Put streams r to a temp file while hashing it, then imports it into the
-// backend under its hash. existed is true when the content was already
-// present (the temp file is discarded and no write happens).
+// backend under its hash and catalogs it. existed is true when the content
+// was already present (only its last-put time changes).
 func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err error) {
 	tmp, err := os.CreateTemp(s.tmpDir, "put-*")
 	if err != nil {
@@ -120,7 +136,7 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 		return "", 0, false, fmt.Errorf("cas: write: %w", err)
 	}
 	// Flush to disk before the import so a crash cannot leave a partial
-	// object under its hash that the dedup fast-path then trusts.
+	// object under its hash.
 	if err := tmp.Sync(); err != nil {
 		_ = tmp.Close()
 		return "", 0, false, fmt.Errorf("cas: sync temp: %w", err)
@@ -144,29 +160,49 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 	}
 
 	defer s.lock(hash)()
-	if s.touch(hash) {
-		return hash, size, true, nil
+	now := time.Now()
+	if found, err := s.touch(hash, now); err != nil || found {
+		return hash, size, found, err
 	}
-	if err := s.blobs.Import(src, b, time.Now()); err != nil {
+	rec := record{loc: locLocal, gzip: b.Gzip, size: size, stored: size, mtime: now}
+	if b.Gzip {
+		fi, err := os.Stat(src)
+		if err != nil {
+			return "", 0, false, err
+		}
+		rec.stored = fi.Size()
+	}
+	// Blob first, record second: a crash in between leaves an orphan blob,
+	// never a record without its blob.
+	if err := s.blobs.Import(src, b, now); err != nil {
 		return "", 0, false, err
+	}
+	if err := s.db.Batch(func(tx *bolt.Tx) error { return putRecord(tx, hash, rec) }); err != nil {
+		s.dirty.Store(true)
+		return "", 0, false, fmt.Errorf("cas: catalog: %w", err)
 	}
 	return hash, size, false, nil
 }
 
-// exists reports whether the object is stored in either form.
+// exists reports whether the object is cataloged.
 func (s *Store) exists(hash string) bool {
-	if _, err := s.blobs.Stat(Blob{Hash: hash}); err == nil {
-		return true
-	}
-	_, err := s.blobs.Stat(Blob{Hash: hash, Gzip: true})
-	return err == nil
+	_, found, err := s.record(hash)
+	return found && err == nil
 }
 
-// touch bumps the mtime of the object, in whichever form it is stored, and
-// reports whether it exists.
-func (s *Store) touch(hash string) bool {
-	now := time.Now()
-	return s.blobs.Touch(Blob{Hash: hash}, now) == nil || s.blobs.Touch(Blob{Hash: hash, Gzip: true}, now) == nil
+// touch sets the object's last-put time to now and reports whether it
+// exists. The caller holds hash's lock.
+func (s *Store) touch(hash string, now time.Time) (found bool, err error) {
+	err = s.db.Batch(func(tx *bolt.Tx) error {
+		r, ok, err := getRecord(tx, hash)
+		found = ok
+		if err != nil || !ok {
+			return err
+		}
+		r.mtime = now
+		return putRecord(tx, hash, r)
+	})
+	return found, err
 }
 
 // Open returns the object's content (caller closes it) and its info, for
@@ -175,31 +211,37 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 	if !ValidHash(hash) {
 		return nil, ObjectInfo{}, ErrNotFound
 	}
-	r, bi, err := s.blobs.Open(Blob{Hash: hash})
-	gz := false
-	if errors.Is(err, ErrNotFound) {
-		r, bi, err = s.blobs.Open(Blob{Hash: hash, Gzip: true})
-		gz = true
-		if errors.Is(err, ErrNotFound) {
-			// Deleted and put again (plain) between the two opens.
-			r, bi, err = s.blobs.Open(Blob{Hash: hash})
-			gz = false
+	// The stored form can change between the lookup and the open (a
+	// concurrent compression or delete): look again a few times.
+	for attempt := 0; ; attempt++ {
+		rec, found, err := s.record(hash)
+		if err != nil {
+			return nil, ObjectInfo{}, err
 		}
+		if !found {
+			return nil, ObjectInfo{}, ErrNotFound
+		}
+		info := ObjectInfo{Size: rec.size, ModTime: rec.mtime, Gzip: rec.gzip}
+		r, bi, err := s.blobs.Open(Blob{Hash: hash, Gzip: rec.gzip})
+		if errors.Is(err, ErrNotFound) {
+			if attempt < 2 {
+				continue
+			}
+			return nil, ObjectInfo{}, fmt.Errorf("%w: %s", errBlobMissing, hash)
+		}
+		if err != nil {
+			return nil, ObjectInfo{}, err
+		}
+		if !rec.gzip {
+			return r, info, nil
+		}
+		zr, err := newGzipReader(r, bi.Size)
+		if err != nil {
+			_ = r.Close()
+			return nil, ObjectInfo{}, err
+		}
+		return zr, info, nil
 	}
-	if err != nil {
-		return nil, ObjectInfo{}, err
-	}
-	info := ObjectInfo{Size: bi.Size, ModTime: bi.ModTime, Gzip: gz}
-	if !gz {
-		return r, info, nil
-	}
-	zr, err := newGzipReader(r, bi.Size)
-	if err != nil {
-		_ = r.Close()
-		return nil, ObjectInfo{}, err
-	}
-	info.Size = zr.size
-	return zr, info, nil
 }
 
 // Delete removes the object unless it was put at or after unusedBefore (a
@@ -210,23 +252,29 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 		return 0, false, ErrNotFound
 	}
 	defer s.lock(hash)()
-	f, info, err := s.Open(hash)
+	rec, found, err := s.record(hash)
 	if err != nil {
 		return 0, false, err
 	}
-	goutils.CloseQuietly(f)
-	if !info.ModTime.Before(unusedBefore) {
-		return info.Size, false, nil
+	if !found {
+		return 0, false, ErrNotFound
 	}
-	// Labels go first: a crash in between leaves an unlabelled object, never
-	// labels of an absent one.
-	if err := s.dropLabels(hash); err != nil {
+	if !rec.mtime.Before(unusedBefore) {
+		return rec.size, false, nil
+	}
+	// Record and labels first, blob second: a crash in between leaves an
+	// orphan blob, never a record without its blob.
+	err = s.db.Batch(func(tx *bolt.Tx) error {
+		if err := putLabels(tx, hash, nil); err != nil {
+			return err
+		}
+		return tx.Bucket(objectsBucket).Delete(hashKey(hash))
+	})
+	if err != nil {
 		return 0, false, err
 	}
-	if err := s.blobs.Remove(Blob{Hash: hash, Gzip: info.Gzip}); err != nil {
-		return 0, false, err
+	if err := s.blobs.Remove(Blob{Hash: hash, Gzip: rec.gzip}); err != nil && !errors.Is(err, ErrNotFound) {
+		s.dirty.Store(true) // the next start collects it
 	}
-	// Both forms exist only after a crash in the middle of CompressExisting.
-	_ = s.blobs.Remove(Blob{Hash: hash, Gzip: !info.Gzip})
-	return info.Size, true, nil
+	return rec.size, true, nil
 }

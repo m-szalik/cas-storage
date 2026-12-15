@@ -120,7 +120,7 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 	// A store owns these entries of its root; another namespace may not sit
 	// there.
 	for abs, name := range paths {
-		for _, reserved := range []string{"objects", "tmp", "labels", labelsDBFile} {
+		for _, reserved := range []string{"objects", "tmp", "labels", labelsDBFile, dbFile} {
 			if other, ok := paths[filepath.Join(abs, reserved)]; ok {
 				return nil, fmt.Errorf("namespace %s: path inside namespace %s (%s)", other, name, reserved)
 			}

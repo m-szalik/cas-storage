@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/m-szalik/goutils"
+	bolt "go.etcd.io/bbolt"
 )
 
 func TestPutIsContentAddressedAndIdempotent(t *testing.T) {
@@ -113,4 +116,20 @@ func TestMkdirAllCreatesNestedAndExisting(t *testing.T) {
 // objectPath is where the file-system backend keeps hash's plain blob.
 func objectPath(s *Store, hash string) string {
 	return s.blobs.(*FSBackend).path(Blob{Hash: hash})
+}
+
+// setPutTime sets the object's last-put time in the catalog.
+func setPutTime(t *testing.T, s *Store, hash string, tm time.Time) {
+	t.Helper()
+	err := s.db.Update(func(tx *bolt.Tx) error {
+		r, found, err := getRecord(tx, hash)
+		if err != nil || !found {
+			return fmt.Errorf("record of %s: found=%v err=%v", hash, found, err)
+		}
+		r.mtime = tm
+		return putRecord(tx, hash, r)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
 }
