@@ -14,11 +14,11 @@ jobs:
   binaries:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
-      - uses: go-task/setup-task@v1
+      - uses: go-task/setup-task@v2
       - run: go vet ./...
       - run: go test -race ./...
       - run: task dist VERSION="${GITHUB_REF_NAME#v}"
