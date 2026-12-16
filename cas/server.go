@@ -372,14 +372,15 @@ func withAuth(next http.Handler, auth *Auth) http.Handler {
 func withLogging(next http.Handler, log *slog.Logger, m *requestMetrics) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
-		m.inFlight.Add(1)
+		m.enter(start)
 		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 		body := &countingReader{r: r.Body}
 		r.Body = body
 		// Deferred: a handler may abort with panic(http.ErrAbortHandler).
 		defer func() {
-			m.inFlight.Add(-1)
-			dur := time.Since(start)
+			end := time.Now()
+			m.leave(end)
+			dur := end.Sub(start)
 			route := rec.route
 			if route == "" {
 				route = "other"

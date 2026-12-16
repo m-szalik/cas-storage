@@ -21,9 +21,19 @@ import (
 // histogram.
 var durationBuckets = []float64{0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30}
 
+// peakWindow is how far back cas_http_requests_in_flight_max_1m looks.
+const peakWindow = 60
+
 // requestMetrics are the counters of the HTTP API.
 type requestMetrics struct {
 	inFlight atomic.Int64
+
+	// Peaks of inFlight: since start, and per second of the last peakWindow
+	// (slot i holds second secs[i]).
+	peakMu    sync.Mutex
+	peakEver  int64
+	peakSecs  [peakWindow]int64
+	peakLevel [peakWindow]int64
 
 	mu        sync.Mutex
 	requests  map[requestKey]int64
@@ -43,6 +53,45 @@ type histogram struct {
 func newRequestMetrics() *requestMetrics {
 	return &requestMetrics{requests: map[requestKey]int64{}, bytesIn: map[string]int64{},
 		bytesOut: map[string]int64{}, durations: map[string]*histogram{}}
+}
+
+// enter counts a request starting.
+func (m *requestMetrics) enter(now time.Time) {
+	m.peakMu.Lock()
+	defer m.peakMu.Unlock()
+	m.notePeak(now, m.inFlight.Add(1))
+}
+
+// leave counts a request finishing. The level before it counts as a peak:
+// a load that ends within the window shows in it even when it began earlier.
+func (m *requestMetrics) leave(now time.Time) {
+	m.peakMu.Lock()
+	defer m.peakMu.Unlock()
+	m.notePeak(now, m.inFlight.Add(-1)+1)
+}
+
+func (m *requestMetrics) notePeak(now time.Time, n int64) {
+	sec := now.Unix()
+	i := sec % peakWindow
+	if m.peakSecs[i] != sec {
+		m.peakSecs[i], m.peakLevel[i] = sec, 0
+	}
+	m.peakLevel[i] = max(m.peakLevel[i], n)
+	m.peakEver = max(m.peakEver, n)
+}
+
+// peaks answers the most requests served at once in the last peakWindow
+// seconds and since start.
+func (m *requestMetrics) peaks(now time.Time) (window, ever int64) {
+	m.peakMu.Lock()
+	defer m.peakMu.Unlock()
+	window = m.inFlight.Load()
+	for i, sec := range m.peakSecs {
+		if now.Unix()-sec < peakWindow {
+			window = max(window, m.peakLevel[i])
+		}
+	}
+	return window, m.peakEver
 }
 
 // observe records one finished request.
@@ -94,6 +143,11 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 	m := a.metrics()
 	p.family("cas_http_requests_in_flight", "gauge", "Requests being served.")
 	p.sample("cas_http_requests_in_flight", float64(m.inFlight.Load()))
+	window, ever := m.peaks(time.Now())
+	p.family("cas_http_requests_in_flight_max_1m", "gauge", "Most requests served at once in the last minute.")
+	p.sample("cas_http_requests_in_flight_max_1m", float64(window))
+	p.family("cas_http_requests_in_flight_max", "gauge", "Most requests served at once since start.")
+	p.sample("cas_http_requests_in_flight_max", float64(ever))
 	m.mu.Lock()
 	keys := make([]requestKey, 0, len(m.requests))
 	for k := range m.requests {

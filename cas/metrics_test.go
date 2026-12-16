@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestMetrics(t *testing.T) {
@@ -72,5 +73,44 @@ func TestMetrics(t *testing.T) {
 	h = withTestKey(Handler(testAuth(docs, PermRead), slog.New(slog.DiscardHandler), false))
 	if code, _ := call(t, h, http.MethodGet, "/metrics", ""); code != http.StatusForbidden {
 		t.Fatalf("metrics without STATUS = %d", code)
+	}
+}
+
+func TestInFlightPeaks(t *testing.T) {
+	m := newRequestMetrics()
+	t0 := time.Unix(1_000_000, 0)
+	for range 5 {
+		m.enter(t0)
+	}
+	for range 5 {
+		m.leave(t0.Add(10 * time.Second))
+	}
+	if w, e := m.peaks(t0.Add(30 * time.Second)); w != 5 || e != 5 {
+		t.Fatalf("after 5 at once: window %d, ever %d", w, e)
+	}
+	// The peak leaves the window; a level held throughout still counts.
+	m.enter(t0.Add(20 * time.Second))
+	m.enter(t0.Add(20 * time.Second))
+	if w, e := m.peaks(t0.Add(200 * time.Second)); w != 2 || e != 5 {
+		t.Fatalf("a minute later: window %d, ever %d", w, e)
+	}
+	// A load that began before the window and ended within it counts.
+	m.leave(t0.Add(250 * time.Second))
+	m.leave(t0.Add(250 * time.Second))
+	if w, _ := m.peaks(t0.Add(260 * time.Second)); w != 2 {
+		t.Fatalf("after the long requests ended: window %d", w)
+	}
+	if w, _ := m.peaks(t0.Add(400 * time.Second)); w != 0 {
+		t.Fatalf("idle: window %d", w)
+	}
+
+	var out strings.Builder
+	a := &Auth{Namespaces: map[string]*Store{}}
+	a.metrics().enter(time.Now())
+	a.WriteMetrics(&out, "")
+	for _, want := range []string{"cas_http_requests_in_flight_max_1m 1\n", "cas_http_requests_in_flight_max 1\n"} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("metrics lack %q", want)
+		}
 	}
 }

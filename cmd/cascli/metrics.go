@@ -93,11 +93,15 @@ func printMetricsSummary(w io.Writer, text string) error {
 	}
 	reqs := map[reqKey]float64{}
 	lats := map[string]*lat{}
-	var inFlight, in, out float64
+	var inFlight, maxMinute, maxEver, in, out float64
 	for _, s := range parseMetrics(text) {
 		switch s.name {
 		case "cas_http_requests_in_flight":
 			inFlight = s.value
+		case "cas_http_requests_in_flight_max_1m":
+			maxMinute = s.value
+		case "cas_http_requests_in_flight_max":
+			maxEver = s.value
 		case "cas_http_request_bytes_total":
 			in += s.value
 		case "cas_http_response_bytes_total":
@@ -126,7 +130,8 @@ func printMetricsSummary(w io.Writer, text string) error {
 	}
 
 	tw := tabwriter.NewWriter(w, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintf(tw, "in flight\t%.0f\nreceived\t%s\nsent\t%s\n\n", inFlight, humanBytes(int64(in)), humanBytes(int64(out)))
+	_, _ = fmt.Fprintf(tw, "in flight\t%.0f (max %.0f in the last minute, %.0f since start)\nreceived\t%s\nsent\t%s\n\n",
+		inFlight, maxMinute, maxEver, humanBytes(int64(in)), humanBytes(int64(out)))
 	keys := make([]reqKey, 0, len(reqs))
 	for k := range reqs {
 		keys = append(keys, k)
