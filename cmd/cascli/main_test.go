@@ -302,3 +302,15 @@ func TestCLIBackupDir(t *testing.T) {
 		}
 	}
 }
+
+func TestCLICompletionNeedsNoServer(t *testing.T) {
+	var out bytes.Buffer
+	cmd := newRootCmd(envOf(map[string]string{"CASCLI_CONFIG": filepath.Join(t.TempDir(), "none.yaml")}), strings.NewReader(""), &out)
+	cmd.SetArgs([]string{"completion", "bash"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "bash completion") {
+		t.Fatalf("completion printed %.80q", out.String())
+	}
+}

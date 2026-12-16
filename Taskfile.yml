@@ -36,6 +36,20 @@ tasks:
       - 'CGO_ENABLED=0 {{.GO}} build -trimpath -o bin/cas-storage ./cmd/cas-storage'
       - 'CGO_ENABLED=0 {{.GO}} build -trimpath -o bin/cascli ./cmd/cascli'
 
+  install:
+    desc: 'Install cascli for the current user, with bash completion: BINDIR (default ~/.local/bin), completion in ~/.local/share/bash-completion/completions'
+    vars:
+      BINDIR: '{{.BINDIR | default (print .HOME "/.local/bin")}}'
+      COMPDIR:
+        sh: echo "${XDG_DATA_HOME:-$HOME/.local/share}/bash-completion/completions"
+    silent: true
+    cmds:
+      - mkdir -p "{{.BINDIR}}" "{{.COMPDIR}}"
+      - 'CGO_ENABLED=0 {{.GO}} build -trimpath -ldflags "-X main.version={{.VER}}" -o "{{.BINDIR}}/cascli" ./cmd/cascli'
+      - '"{{.BINDIR}}/cascli" completion bash > "{{.COMPDIR}}/cascli"'
+      - 'echo "installed {{.BINDIR}}/cascli ($("{{.BINDIR}}/cascli" --version)) and {{.COMPDIR}}/cascli; open a new shell for completion"'
+      - 'case ":$PATH:" in *":{{.BINDIR}}:"*) ;; *) echo "note: {{.BINDIR}} is not on PATH";; esac'
+
   dist:
     desc: 'Build release archives into dist/: cascli for linux, darwin and windows, cas-storage for linux (amd64, arm64), plus sha256sums.txt'
     vars:

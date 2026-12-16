@@ -209,8 +209,10 @@ res, err := c.Restore(ctx, tar, "")         // previous token, or "" (refuses a 
 ## CLI
 
 `cascli` (a binary from the GitHub Releases, `go install
-github.com/m-szalik/cas-storage/cmd/cascli@latest`, or `task build` →
-`bin/cascli`) wraps the Go client. The server and the key come from a context
+github.com/m-szalik/cas-storage/cmd/cascli@latest`, `task build` →
+`bin/cascli`, or `task install` → `~/.local/bin/cascli` with bash completion)
+wraps the Go client. Completion for other shells: `cascli completion
+zsh|fish|powershell`. The server and the key come from a context
 of the config file, like a kubeconfig, or from the environment; the key is
 never a flag, so it stays out of the shell history.
 

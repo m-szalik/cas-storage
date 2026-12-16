@@ -66,7 +66,10 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 			"  CASCLI_CONFIG  config file (default ~/.config/cascli/config.yaml)",
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		PersistentPreRunE: func(*cobra.Command, []string) error {
+		PersistentPreRunE: func(cmd *cobra.Command, _ []string) error {
+			if isCompletion(cmd) {
+				return nil // shell completion needs no server
+			}
 			var err error
 			tgt, err = resolveTarget(getenv, contextName)
 			return err
@@ -463,4 +466,14 @@ func saveBackup(body io.Reader, path string) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// isCompletion reports whether cmd generates or answers shell completion.
+func isCompletion(cmd *cobra.Command) bool {
+	switch cmd.Name() {
+	case cobra.ShellCompRequestCmd, cobra.ShellCompNoDescRequestCmd:
+		return true
+	}
+	p := cmd.Parent()
+	return p != nil && p.Name() == "completion" && p.Parent() == cmd.Root()
 }
