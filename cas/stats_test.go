@@ -54,7 +54,7 @@ func TestStatusCounts(t *testing.T) {
 
 	// The counts built at start equal the ones kept along the way.
 	s2, _ := Open(root)
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	s2.InlineMaxSize, s2.Compress = 16, true
 	st2, _ := s2.Status("ns", true)
 	if st2.Objects != st.Objects {

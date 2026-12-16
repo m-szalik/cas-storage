@@ -407,7 +407,7 @@ func (c Config) setBackends(s *Store, name string, ns NamespaceConfig) error {
 	}
 	rules := make([]Rule, len(ns.Rules))
 	for i, r := range ns.Rules {
-		rules[i] = Rule{Labels: r.Labels, Backend: r.Backend}
+		rules[i] = Rule(r)
 	}
 	return s.SetBackends(specs, def, rules)
 }

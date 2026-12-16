@@ -92,7 +92,7 @@ func TestCatalogBuiltFromAnExistingStore(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	if _, _, err := s2.Open(stray); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("stray file served: %v", err)
 	}
@@ -118,7 +118,7 @@ func TestLabelsDBRenamedToStoreDB(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	if _, err := os.Stat(filepath.Join(root, labelsDBFile)); !os.IsNotExist(err) {
 		t.Fatalf("labels.db still there: %v", err)
 	}
@@ -185,7 +185,7 @@ func TestOrphansCollectedAfterACrash(t *testing.T) {
 	crash(t, s)
 
 	s, _ = Open(root)
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	if err := s.CollectOrphans(context.Background(), log); err != nil {
 		t.Fatal(err)
 	}
@@ -204,7 +204,7 @@ func TestDirtyStoreNotMarkedClean(t *testing.T) {
 	s.dirty.Store(true)
 	_ = s.Close()
 	s, _ = Open(root)
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	if s.wasClean {
 		t.Fatal("dirty store reopened as clean")
 	}

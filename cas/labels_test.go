@@ -201,7 +201,7 @@ func TestLabelsSurviveReopen(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	want := map[string]string{"src": "ted", "lang": "pl"}
 	if m, _ := s2.Labels(h); !reflect.DeepEqual(m, want) {
 		t.Fatalf("labels after reopen = %v", m)
@@ -229,7 +229,7 @@ func TestOpenImportsLabelFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	if m, _ := s2.Labels(h); !reflect.DeepEqual(m, map[string]string{"src": "ted"}) {
 		t.Fatalf("imported labels = %v", m)
 	}
@@ -248,7 +248,7 @@ func TestOpenImportsLabelFiles(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer s3.Close()
+	defer func() { _ = s3.Close() }()
 	if _, err := os.Stat(other); err != nil {
 		t.Fatalf("unrelated file removed: %v", err)
 	}

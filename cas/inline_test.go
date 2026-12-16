@@ -161,7 +161,7 @@ func TestMovedBlobIsAnOrphan(t *testing.T) {
 	writeOldBlob(t, root, []byte("tiny"), false, time.Now())
 	crash(t, s)
 	s, _ = Open(root)
-	defer s.Close()
+	defer func() { _ = s.Close() }()
 	if err := s.CollectOrphans(context.Background(), slog.New(slog.DiscardHandler)); err != nil {
 		t.Fatal(err)
 	}

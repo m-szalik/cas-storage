@@ -4,6 +4,9 @@ vars:
   GO: '{{.GO | default "go"}}'
   IMAGE: '{{.IMAGE | default "cas-storage"}}'
   CHART: deploy/helm/cas-storage
+  # Run with `go run`: built with the project's Go, so it can read its
+  # standard library (an installed binary built with an older Go cannot).
+  GOLANGCI_LINT: github.com/golangci/golangci-lint/v2/cmd/golangci-lint@v2.16.0
   VER:
     sh: git describe --tags --always --dirty 2>/dev/null || echo dev
 
@@ -20,10 +23,10 @@ tasks:
       - '{{.GO}} fmt ./...'
 
   lint:
-    desc: Run go vet and golangci-lint (when installed)
+    desc: Run go vet and golangci-lint (pinned version, built with the project's Go)
     cmds:
       - '{{.GO}} vet ./...'
-      - 'if command -v golangci-lint >/dev/null; then golangci-lint run ./...; else echo "golangci-lint not installed, skipped"; fi'
+      - '{{.GO}} run {{.GOLANGCI_LINT}} run ./...'
 
   test:
     desc: Run the tests

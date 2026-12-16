@@ -232,7 +232,7 @@ func TestConcurrentSetLabelKeepsAll(t *testing.T) {
 	}
 	_ = s.Close()
 	s2, _ := Open(root)
-	defer s2.Close()
+	defer func() { _ = s2.Close() }()
 	if m, _ := s2.Labels(h); len(m) != n {
 		t.Fatalf("%d labels on disk, want %d", len(m), n)
 	}

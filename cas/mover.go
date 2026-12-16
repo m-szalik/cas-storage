@@ -262,7 +262,7 @@ func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint
 
 	var data []byte // the inline bytes
 	var tmp string  // the staged file
-	stored := rec.stored
+	var stored int64
 	if to == locInline {
 		if data, err = io.ReadAll(r); err != nil {
 			return err
