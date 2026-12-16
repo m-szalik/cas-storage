@@ -23,6 +23,7 @@ const gzSuffix = ".gz"
 // renames, so the imported files must be on the same file system.
 type FSBackend struct {
 	dir string
+	m   *backendMetrics // its fsyncs; nil without a store
 }
 
 // NewFSBackend returns a Backend on dir, creating it when missing.
@@ -55,11 +56,16 @@ func (f *FSBackend) Import(path string, b Blob, mtime time.Time) error {
 	}
 	// The new name is durable only once its directory is synced: without it
 	// a power loss could lose an object already answered as created.
-	if err := syncDir(filepath.Dir(f.path(b))); err != nil {
+	start := time.Now()
+	err := syncDir(filepath.Dir(f.path(b)))
+	f.m.fsync(start)
+	if err != nil {
 		return fmt.Errorf("cas: sync shard: %w", err)
 	}
 	return nil
 }
+
+func (f *FSBackend) setMetrics(m *backendMetrics) { f.m = m }
 
 // importFile is Import without the sync of the blob's directory: the blob is
 // durable only after a sync of the file system (see syncFS).
@@ -78,7 +84,7 @@ func (f *FSBackend) importFile(path string, b Blob, mtime time.Time) error {
 		}
 		// Another file system (a backend on another volume): copy next to
 		// the destination, then rename there.
-		if err := copyInto(path, dst, mtime); err != nil {
+		if err := copyInto(path, dst, mtime, f.m); err != nil {
 			return err
 		}
 		_ = os.Remove(path)
@@ -135,8 +141,8 @@ func (f *FSBackend) Walk(ctx context.Context, fn func(b Blob, info BlobInfo) err
 }
 
 // copyInto copies the file src to a temp file in dst's directory, syncs it
-// and renames it to dst.
-func copyInto(src, dst string, mtime time.Time) error {
+// (counted in m) and renames it to dst.
+func copyInto(src, dst string, mtime time.Time, m *backendMetrics) error {
 	in, err := os.Open(src)
 	if err != nil {
 		return err
@@ -149,7 +155,9 @@ func copyInto(src, dst string, mtime time.Time) error {
 	tmp := out.Name()
 	_, err = io.Copy(out, in)
 	if err == nil {
+		start := time.Now()
 		err = out.Sync()
+		m.fsync(start)
 	}
 	if cerr := out.Close(); err == nil {
 		err = cerr

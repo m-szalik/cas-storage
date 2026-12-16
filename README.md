@@ -335,6 +335,19 @@ namespaces:
 10. `cascli status` shows the files, bytes and free space per backend; the
    metrics `cas_backend_objects`, `cas_backend_stored_bytes` and
    `cas_backend_volume_bytes` too.
+11. How each backend works (labels `namespace`, `backend`, `type`; background
+   work and requests together), in `/metrics` and as tables in
+   `cascli metrics`:
+
+   | Metric | Backends | Meaning |
+   |---|---|---|
+   | `cas_backend_operations_total{op,result}` | all | `import` (write), `open` (read), `stat`, `remove`, `walk`; `result` `ok`, `not_found`, `error` |
+   | `cas_backend_operation_duration_seconds{op}` | all | histogram; `open` until the content can be read |
+   | `cas_backend_written_bytes_total`, `cas_backend_read_bytes_total` | all | bytes imported (as stored) and read from blobs (also the 512 bytes a `GET` reads to tell the content type) |
+   | `cas_backend_fsyncs_total`, `cas_backend_fsync_duration_seconds` | `fs` | fsyncs of files and directories; `local` also counts those of the staged uploads (`<root>/tmp`, the same volume) |
+   | `cas_backend_http_requests_total{method,code}`, `cas_backend_http_request_duration_seconds{method}` | `s3`, `cas` | requests by status code (`error`: no answer: network, TLS, timeout), time to the response headers |
+   | `cas_backend_network_sent_bytes_total`, `cas_backend_network_received_bytes_total` | `s3`, `cas` | request and response body bytes |
+   | `cas_db_commits_total`, `cas_db_commit_duration_seconds` | catalog database | commits of `store.db` (inline objects included), each with its fsyncs, from the first change to the end |
 
 Objects stored before namespaces existed sit in `<STORAGE_DIR>/objects`; to
 keep serving them, give one namespace `path: <STORAGE_DIR>`. A namespace path
@@ -415,7 +428,7 @@ cascli restore --dir /backups/docs                         # whole newest chain
 cascli pack ./docs -o seed.tar                             # backup from files (+ <file>.labels.json), no server
 cascli restore seed.tar                                    # feed the server with it
 cascli status                                              # or --json; includes running tasks
-cascli metrics                                             # tables; --raw: Prometheus text
+cascli metrics                                             # tables (requests, backends, database); --raw: Prometheus text
 ```
 
 Errors exit with 2 (and `exists` with 1 for an absent object).

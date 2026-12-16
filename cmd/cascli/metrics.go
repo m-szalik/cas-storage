@@ -83,18 +83,89 @@ func parsePromLabels(s string, m map[string]string) (string, bool) {
 	}
 }
 
+// lat is a duration histogram, or the sum of several.
+type lat struct {
+	count, sum float64
+	buckets    map[float64]float64 // le -> cumulative count
+}
+
+// add adds a _count, _sum or _bucket sample of a histogram named name.
+func (l *lat) add(name string, s sample) {
+	switch {
+	case strings.HasSuffix(name, "_count"):
+		l.count += s.value
+	case strings.HasSuffix(name, "_sum"):
+		l.sum += s.value
+	default:
+		if le, err := strconv.ParseFloat(s.labels["le"], 64); err == nil {
+			l.buckets[le] += s.value
+		}
+	}
+}
+
+// avgP95 answers the average and the upper bound of the 95th percentile.
+func (l *lat) avgP95() (string, string) {
+	if l == nil || l.count == 0 {
+		return "-", "-"
+	}
+	return time.Duration(l.sum / l.count * float64(time.Second)).Round(time.Microsecond).String(), p95(l.buckets, l.count)
+}
+
+// backendSummary sums a backend's metrics.
+type backendSummary struct {
+	typ                                  string
+	ops, errors, read, written           float64
+	fsyncs, requests, failed, sent, recv float64
+	opLat, fsyncLat                      *lat
+}
+
 // printMetricsSummary writes the request metrics as tables: totals, counts
-// by route, method and code, and latency by route.
+// by route, method and code, and latency by route; then the backends and
+// the catalog database.
 func printMetricsSummary(w io.Writer, text string) error {
 	type reqKey struct{ route, method, code string }
-	type lat struct {
-		count, sum float64
-		buckets    map[float64]float64 // le -> cumulative count
-	}
 	reqs := map[reqKey]float64{}
 	lats := map[string]*lat{}
+	backends := map[string]*backendSummary{}
+	db := &lat{buckets: map[float64]float64{}}
 	var inFlight, maxMinute, maxEver, in, out float64
 	for _, s := range parseMetrics(text) {
+		var b *backendSummary
+		if strings.HasPrefix(s.name, "cas_backend_") && s.labels["backend"] != "" && s.labels["type"] != "" {
+			b = backends[s.labels["backend"]]
+			if b == nil {
+				b = &backendSummary{typ: s.labels["type"], opLat: &lat{buckets: map[float64]float64{}}, fsyncLat: &lat{buckets: map[float64]float64{}}}
+				backends[s.labels["backend"]] = b
+			}
+		}
+		switch base := strings.TrimSuffix(strings.TrimSuffix(strings.TrimSuffix(s.name, "_bucket"), "_count"), "_sum"); {
+		case b != nil && s.name == "cas_backend_operations_total":
+			b.ops += s.value
+			if s.labels["result"] == "error" {
+				b.errors += s.value
+			}
+		case b != nil && base == "cas_backend_operation_duration_seconds":
+			b.opLat.add(s.name, s)
+		case b != nil && s.name == "cas_backend_read_bytes_total":
+			b.read += s.value
+		case b != nil && s.name == "cas_backend_written_bytes_total":
+			b.written += s.value
+		case b != nil && s.name == "cas_backend_fsyncs_total":
+			b.fsyncs += s.value
+		case b != nil && base == "cas_backend_fsync_duration_seconds":
+			b.fsyncLat.add(s.name, s)
+		case b != nil && s.name == "cas_backend_http_requests_total":
+			b.requests += s.value
+			if code := s.labels["code"]; code == "error" || code >= "500" {
+				b.failed += s.value
+			}
+		case b != nil && s.name == "cas_backend_network_sent_bytes_total":
+			b.sent += s.value
+		case b != nil && s.name == "cas_backend_network_received_bytes_total":
+			b.recv += s.value
+		case base == "cas_db_commit_duration_seconds":
+			db.add(s.name, s)
+		}
 		switch s.name {
 		case "cas_http_requests_in_flight":
 			inFlight = s.value
@@ -115,17 +186,7 @@ func printMetricsSummary(w io.Writer, text string) error {
 				l = &lat{buckets: map[float64]float64{}}
 				lats[route] = l
 			}
-			switch s.name {
-			case "cas_http_request_duration_seconds_count":
-				l.count = s.value
-			case "cas_http_request_duration_seconds_sum":
-				l.sum = s.value
-			default:
-				le, err := strconv.ParseFloat(s.labels["le"], 64)
-				if err == nil {
-					l.buckets[le] = s.value
-				}
-			}
+			l.add(s.name, s)
 		}
 	}
 
@@ -155,8 +216,36 @@ func printMetricsSummary(w io.Writer, text string) error {
 		if l.count == 0 {
 			continue
 		}
-		avg := time.Duration(l.sum / l.count * float64(time.Second))
-		_, _ = fmt.Fprintf(tw, "%s\t%.0f\t%s\t%s\n", r, l.count, avg.Round(time.Microsecond), p95(l.buckets, l.count))
+		avg, p := l.avgP95()
+		_, _ = fmt.Fprintf(tw, "%s\t%.0f\t%s\t%s\n", r, l.count, avg, p)
+	}
+	if len(backends) > 0 {
+		_, _ = fmt.Fprintln(tw, "\nBACKEND\tTYPE\tOPS\tERRORS\tAVG\tP95 <=\tREAD\tWRITTEN\tFSYNCS\tFSYNC AVG\tREQUESTS\tFAILED\tSENT\tRECEIVED")
+		names := make([]string, 0, len(backends))
+		for n := range backends {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		for _, n := range names {
+			b := backends[n]
+			avg, p := b.opLat.avgP95()
+			fsyncs, fsyncAvg := "-", "-"
+			if b.typ == "fs" {
+				fsyncs = fmt.Sprintf("%.0f", b.fsyncs)
+				fsyncAvg, _ = b.fsyncLat.avgP95()
+			}
+			requests, failed, sent, recv := "-", "-", "-", "-"
+			if b.typ != "fs" {
+				requests, failed = fmt.Sprintf("%.0f", b.requests), fmt.Sprintf("%.0f", b.failed)
+				sent, recv = humanBytes(int64(b.sent)), humanBytes(int64(b.recv))
+			}
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%.0f\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n, b.typ, b.ops, b.errors, avg, p,
+				humanBytes(int64(b.read)), humanBytes(int64(b.written)), fsyncs, fsyncAvg, requests, failed, sent, recv)
+		}
+	}
+	if db.count > 0 {
+		avg, p := db.avgP95()
+		_, _ = fmt.Fprintf(tw, "\nDATABASE\tCOMMITS\tAVG\tP95 <=\ncatalog\t%.0f\t%s\t%s\n", db.count, avg, p)
 	}
 	return tw.Flush()
 }

@@ -32,6 +32,8 @@ type S3Backend struct {
 	client *http.Client
 }
 
+func (s *S3Backend) setMetrics(m *backendMetrics) { s.client = meteredClient(s.client, m) }
+
 // S3Config configures an S3Backend.
 type S3Config struct {
 	Endpoint  string // default https://s3.<region>.amazonaws.com

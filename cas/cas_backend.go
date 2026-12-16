@@ -30,6 +30,8 @@ type CASBackend struct {
 	client *http.Client
 }
 
+func (c *CASBackend) setMetrics(m *backendMetrics) { c.client = meteredClient(c.client, m) }
+
 // CASConfig configures a CASBackend.
 type CASConfig struct {
 	URL    string // of the server, e.g. https://cas2.example:8080

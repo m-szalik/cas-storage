@@ -106,7 +106,10 @@ func (s *Store) Restore(ctx context.Context, r io.Reader, prev string, allowDele
 		return rs.res, fmt.Errorf("%w: the backup lists deleted objects, deletes are not allowed", ErrRestoreRefused)
 	}
 	for back, files := range rs.unsynced {
-		if err := syncFS(back.Backend.(*FSBackend).dir, files); err != nil {
+		start := time.Now()
+		err := syncFS(back.Backend.(*FSBackend).dir, files)
+		back.m.fsync(start)
+		if err != nil {
 			return rs.res, fmt.Errorf("cas: restore: sync backend %s: %w", back.Name, err)
 		}
 	}
@@ -311,13 +314,11 @@ func (rs *restorer) importBlob(e *restoreEntry, tmp string) error {
 	}
 	defer s.lock(e.hash)()
 	now := time.Now()
-	if fsb, ok := dst.Backend.(*FSBackend); ok {
-		if err := fsb.importFile(src, b, now); err != nil {
-			return err
-		}
-		rs.unsynced[dst] = append(rs.unsynced[dst], fsb.path(b))
-	} else if err := dst.Backend.Import(src, b, now); err != nil {
+	if err := dst.importBlob(src, b, now, false); err != nil {
 		return err
+	}
+	if fsb, ok := dst.Backend.(*FSBackend); ok {
+		rs.unsynced[dst] = append(rs.unsynced[dst], fsb.path(b))
 	}
 	e.back, e.rec = dst, rec
 	return nil
@@ -409,7 +410,7 @@ func (rs *restorer) commitBatch(batch []*restoreEntry) error {
 	var addedRecs []record
 	var relabelled []string
 	labelled := 0
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *bolt.Tx) error {
 		for _, e := range batch {
 			cur, found, err := getRecord(tx, e.hash)
 			if err != nil {

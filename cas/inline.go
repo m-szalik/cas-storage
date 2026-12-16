@@ -140,7 +140,7 @@ func (s *Store) compressInline(hash string) (int64, error) {
 	}
 	old := rec
 	rec.gzip, rec.stored = true, int64(len(z))
-	if err := s.db.Batch(func(tx *bolt.Tx) error { return putInline(tx, hash, rec, z) }); err != nil {
+	if err := s.batch(func(tx *bolt.Tx) error { return putInline(tx, hash, rec, z) }); err != nil {
 		return 0, err
 	}
 	s.counts.apply(&old, &rec)

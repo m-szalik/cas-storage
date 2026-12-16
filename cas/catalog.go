@@ -183,7 +183,7 @@ func (s *Store) Close() error {
 	}
 	var err error
 	if !s.dirty.Load() {
-		err = s.db.Update(func(tx *bolt.Tx) error {
+		err = s.update(func(tx *bolt.Tx) error {
 			return tx.Bucket(metaBucket).Put(metaClean, []byte{1})
 		})
 	}
@@ -213,7 +213,7 @@ func (s *Store) buildCatalog() error {
 	start, lastLog := time.Now(), time.Now()
 	var blobs int
 	flush := func() error {
-		err := s.db.Update(func(tx *bolt.Tx) error {
+		err := s.update(func(tx *bolt.Tx) error {
 			for _, e := range batch {
 				old, found, err := getRecord(tx, e.hash)
 				if err != nil {
@@ -261,7 +261,7 @@ func (s *Store) buildCatalog() error {
 		err = flush()
 	}
 	if err == nil {
-		err = s.db.Update(func(tx *bolt.Tx) error {
+		err = s.update(func(tx *bolt.Tx) error {
 			return tx.Bucket(metaBucket).Put(metaCatalog, []byte{catalogVersion})
 		})
 	}
@@ -281,7 +281,7 @@ func (s *Store) buildCatalog() error {
 
 // gzipBlobSize reads the uncompressed length of the gzip blob b.
 func (s *Store) gzipBlobSize(b Blob, stored int64) (int64, error) {
-	r, _, err := s.backends[locLocal].Backend.Open(b)
+	r, _, err := s.backends[locLocal].Open(b)
 	if err != nil {
 		return 0, err
 	}
@@ -350,7 +350,7 @@ func (s *Store) CollectOrphans(ctx context.Context, log *slog.Logger) error {
 	var freed int64
 	var err error
 	for _, back := range s.sortedBackends() {
-		err = errors.Join(err, back.Backend.Walk(ctx, func(b Blob, info BlobInfo) error {
+		err = errors.Join(err, back.Walk(ctx, func(b Blob, info BlobInfo) error {
 			defer k.update(func(st *TaskStatus) { st.Items, st.Affected, st.Bytes = st.Items+1, int64(removed), freed })
 			orphan, err := s.removeOrphan(back, b)
 			if err != nil {
@@ -389,7 +389,7 @@ func (s *Store) removeOrphan(back *storeBackend, b Blob) (bool, error) {
 	if found && rec.loc == back.loc && rec.gzip == b.Gzip {
 		return false, nil
 	}
-	if err := back.Backend.Remove(b); err != nil && !errors.Is(err, ErrNotFound) {
+	if err := back.Remove(b); err != nil && !errors.Is(err, ErrNotFound) {
 		return false, err
 	}
 	return true, nil

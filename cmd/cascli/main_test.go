@@ -197,7 +197,8 @@ func TestCLIMetrics(t *testing.T) {
 	url := testServer(t)
 	mustRun(t, url, "metric data", "put", "-")
 	out := mustRun(t, url, "", "metrics")
-	for _, want := range []string{"received   11 B", "/objects  PUT     201   1", "ROUTE     REQUESTS  AVG"} {
+	for _, want := range []string{"received   11 B", "/objects  PUT     201   1", "ROUTE     REQUESTS  AVG",
+		"BACKEND  TYPE  OPS  ERRORS", "local    fs    0    0", "DATABASE  COMMITS"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("metrics lack %q:\n%s", want, out)
 		}
@@ -428,5 +429,29 @@ func TestCLIPack(t *testing.T) {
 		if _, err := run(t, "", "", "pack", d, "-o", filepath.Join(t.TempDir(), "x.tar")); err == nil {
 			t.Errorf("%s: packed", name)
 		}
+	}
+}
+
+func TestMetricsSummaryBackends(t *testing.T) {
+	text := `cas_backend_operations_total{namespace="n",backend="cold",type="s3",op="import",result="ok"} 3
+cas_backend_operations_total{namespace="n",backend="cold",type="s3",op="open",result="error"} 1
+cas_backend_operation_duration_seconds_bucket{namespace="n",backend="cold",type="s3",op="import",le="0.01"} 3
+cas_backend_operation_duration_seconds_bucket{namespace="n",backend="cold",type="s3",op="import",le="+Inf"} 3
+cas_backend_operation_duration_seconds_sum{namespace="n",backend="cold",type="s3",op="import"} 0.012
+cas_backend_operation_duration_seconds_count{namespace="n",backend="cold",type="s3",op="import"} 3
+cas_backend_read_bytes_total{namespace="n",backend="cold",type="s3"} 2048
+cas_backend_written_bytes_total{namespace="n",backend="cold",type="s3"} 4096
+cas_backend_http_requests_total{namespace="n",backend="cold",type="s3",method="PUT",code="200"} 3
+cas_backend_http_requests_total{namespace="n",backend="cold",type="s3",method="GET",code="503"} 1
+cas_backend_http_requests_total{namespace="n",backend="cold",type="s3",method="GET",code="error"} 1
+cas_backend_network_sent_bytes_total{namespace="n",backend="cold",type="s3"} 4096
+cas_backend_network_received_bytes_total{namespace="n",backend="cold",type="s3"} 2100
+`
+	var out bytes.Buffer
+	if err := printMetricsSummary(&out, text); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "cold     s3    4    1       4ms  10ms    2.0 KiB  4.0 KiB  -       -          5         2       4.0 KiB  2.1 KiB") {
+		t.Fatalf("summary:\n%s", out.String())
 	}
 }

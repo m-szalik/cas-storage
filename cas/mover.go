@@ -277,7 +277,7 @@ func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint
 		defer func() { _ = os.Remove(tmp) }() // no-op after a successful import
 		n, err := io.Copy(f, r)
 		if err == nil {
-			err = f.Sync()
+			err = s.syncStaged(f)
 		}
 		if cerr := f.Close(); err == nil {
 			err = cerr
@@ -294,7 +294,7 @@ func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint
 				return fmt.Errorf("%w: %s free, %s wanted", ErrNoSpace, fmtBytes(free), fmtBytes(stored+dst.MinFree))
 			}
 		}
-		if err := dst.Backend.Import(tmp, Blob{Hash: hash, Gzip: gz}, rec.mtime); err != nil {
+		if err := dst.Import(tmp, Blob{Hash: hash, Gzip: gz}, rec.mtime); err != nil {
 			return err
 		}
 	}
@@ -307,7 +307,7 @@ func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint
 	if err == nil {
 		next := cur
 		next.loc, next.gzip, next.stored = to, gz, stored
-		err = s.db.Batch(func(tx *bolt.Tx) error {
+		err = s.batch(func(tx *bolt.Tx) error {
 			if rec.loc == locInline {
 				if err := tx.Bucket(blobsBucket).Delete(hashKey(hash)); err != nil {
 					return err
@@ -326,7 +326,7 @@ func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint
 	if err != nil {
 		if to != locInline {
 			// The copy is not (or no longer) the object's: drop it.
-			if rerr := s.backends[to].Backend.Remove(Blob{Hash: hash, Gzip: gz}); rerr != nil && !errors.Is(rerr, ErrNotFound) {
+			if rerr := s.backends[to].Remove(Blob{Hash: hash, Gzip: gz}); rerr != nil && !errors.Is(rerr, ErrNotFound) {
 				s.dirty.Store(true)
 			}
 		}
@@ -336,7 +336,7 @@ func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint
 		return err
 	}
 	if rec.loc != locInline {
-		if err := s.backends[rec.loc].Backend.Remove(Blob{Hash: hash, Gzip: rec.gzip}); err != nil && !errors.Is(err, ErrNotFound) {
+		if err := s.backends[rec.loc].Remove(Blob{Hash: hash, Gzip: rec.gzip}); err != nil && !errors.Is(err, ErrNotFound) {
 			s.dirty.Store(true) // the next start collects it
 		}
 	}
@@ -366,7 +366,7 @@ func (s *Store) openStored(hash string, rec record) (io.ReadCloser, error) {
 	if err != nil {
 		return nil, err
 	}
-	r, _, err := b.Backend.Open(Blob{Hash: hash, Gzip: rec.gzip})
+	r, _, err := b.Open(Blob{Hash: hash, Gzip: rec.gzip})
 	if errors.Is(err, ErrNotFound) {
 		return nil, fmt.Errorf("%w: %s", errBlobMissing, hash)
 	}

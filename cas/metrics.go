@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -183,10 +184,6 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 	}
 	m.mu.Unlock()
 
-	type nsStat struct {
-		name string
-		st   NamespaceStatus
-	}
 	var stats []nsStat
 	for _, name := range sortedKeys(a.Namespaces) {
 		if namespace != "" && name != namespace {
@@ -251,6 +248,7 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 			}
 		}
 	}
+	writeBackendMetrics(p, a, stats)
 	p.family("cas_tasks_running", "gauge", "Background tasks and backups running, by task.")
 	for _, s := range stats {
 		running := map[string]int{}
@@ -273,6 +271,108 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 				p.sample("cas_task_progress_ratio", min(1, float64(t.Items)/float64(t.Total)), "namespace", s.name, "task", t.Name)
 			}
 		}
+	}
+}
+
+// nsStat is a namespace's status, for the metrics.
+type nsStat struct {
+	name string
+	st   NamespaceStatus
+}
+
+// writeBackendMetrics writes the metrics of the namespaces' backends and
+// catalog databases.
+func writeBackendMetrics(p *promWriter, a *Auth, stats []nsStat) {
+	type backendSnap struct {
+		labels []string // namespace, backend, type
+		typ    string
+		m      *backendMetrics
+	}
+	var backs []backendSnap
+	dbs := map[string]*histogram{}
+	for _, s := range stats {
+		store := a.Namespaces[s.name]
+		dbs[s.name] = store.dbm.snapshot()
+		for _, b := range store.sortedBackends() {
+			backs = append(backs, backendSnap{[]string{"namespace", s.name, "backend", b.Name, "type", b.Type}, b.Type, b.m.snapshot()})
+		}
+	}
+	with := func(labels []string, more ...string) []string { return slices.Concat(labels, more) }
+	remote := func(typ string) bool { return typ == "s3" || typ == "cas" }
+
+	p.family("cas_backend_operations_total", "counter", "Backend operations (import, open, stat, remove, walk) by result: ok, not_found, error.")
+	for _, b := range backs {
+		keys := make([][2]string, 0, len(b.m.ops))
+		for k := range b.m.ops {
+			keys = append(keys, k)
+		}
+		slices.SortFunc(keys, func(x, y [2]string) int { return strings.Compare(x[0]+" "+x[1], y[0]+" "+y[1]) })
+		for _, k := range keys {
+			p.sample("cas_backend_operations_total", float64(b.m.ops[k]), with(b.labels, "op", k[0], "result", k[1])...)
+		}
+	}
+	p.family("cas_backend_operation_duration_seconds", "histogram", "Duration of backend operations (open: until the content can be read).")
+	for _, b := range backs {
+		for _, op := range sortedKeys(b.m.opTimes) {
+			p.histogram("cas_backend_operation_duration_seconds", ioBuckets, b.m.opTimes[op], with(b.labels, "op", op)...)
+		}
+	}
+	p.family("cas_backend_written_bytes_total", "counter", "Bytes imported into a backend, as stored.")
+	for _, b := range backs {
+		p.sample("cas_backend_written_bytes_total", float64(b.m.written), b.labels...)
+	}
+	p.family("cas_backend_read_bytes_total", "counter", "Bytes read from a backend's blobs.")
+	for _, b := range backs {
+		p.sample("cas_backend_read_bytes_total", float64(b.m.read), b.labels...)
+	}
+	p.family("cas_backend_fsyncs_total", "counter", "Fsyncs of a file-system backend (local: also of the staged uploads).")
+	for _, b := range backs {
+		if b.typ == "fs" {
+			p.sample("cas_backend_fsyncs_total", float64(b.m.fsyncTime.n), b.labels...)
+		}
+	}
+	p.family("cas_backend_fsync_duration_seconds", "histogram", "Duration of the fsyncs of a file-system backend.")
+	for _, b := range backs {
+		if b.typ == "fs" {
+			p.histogram("cas_backend_fsync_duration_seconds", ioBuckets, b.m.fsyncTime, b.labels...)
+		}
+	}
+	p.family("cas_backend_http_requests_total", "counter", "HTTP requests of a remote backend by method and status code (error: no answer).")
+	for _, b := range backs {
+		keys := make([][2]string, 0, len(b.m.requests))
+		for k := range b.m.requests {
+			keys = append(keys, k)
+		}
+		slices.SortFunc(keys, func(x, y [2]string) int { return strings.Compare(x[0]+" "+x[1], y[0]+" "+y[1]) })
+		for _, k := range keys {
+			p.sample("cas_backend_http_requests_total", float64(b.m.requests[k]), with(b.labels, "method", k[0], "code", k[1])...)
+		}
+	}
+	p.family("cas_backend_http_request_duration_seconds", "histogram", "Time of a remote backend's HTTP requests until the response headers.")
+	for _, b := range backs {
+		for _, method := range sortedKeys(b.m.reqTimes) {
+			p.histogram("cas_backend_http_request_duration_seconds", ioBuckets, b.m.reqTimes[method], with(b.labels, "method", method)...)
+		}
+	}
+	p.family("cas_backend_network_sent_bytes_total", "counter", "Request body bytes a remote backend sent.")
+	for _, b := range backs {
+		if remote(b.typ) {
+			p.sample("cas_backend_network_sent_bytes_total", float64(b.m.sent), b.labels...)
+		}
+	}
+	p.family("cas_backend_network_received_bytes_total", "counter", "Response body bytes a remote backend received.")
+	for _, b := range backs {
+		if remote(b.typ) {
+			p.sample("cas_backend_network_received_bytes_total", float64(b.m.received), b.labels...)
+		}
+	}
+	p.family("cas_db_commits_total", "counter", "Commits of the catalog database (each one fsyncs it).")
+	for _, s := range stats {
+		p.sample("cas_db_commits_total", float64(dbs[s.name].n), "namespace", s.name)
+	}
+	p.family("cas_db_commit_duration_seconds", "histogram", "Duration of a catalog database commit, from its first change to its end, fsyncs included.")
+	for _, s := range stats {
+		p.histogram("cas_db_commit_duration_seconds", ioBuckets, dbs[s.name], "namespace", s.name)
 	}
 }
 
@@ -309,6 +409,18 @@ func (p *promWriter) sample(name string, value float64, labels ...string) {
 		b.WriteByte('}')
 	}
 	_, _ = fmt.Fprintf(p.w, "%s %s\n", b.String(), strconv.FormatFloat(value, 'g', -1, 64))
+}
+
+// histogram writes the samples of h, a histogram over bounds.
+func (p *promWriter) histogram(name string, bounds []float64, h *histogram, labels ...string) {
+	var cum int64
+	for i, le := range bounds {
+		cum += h.counts[i]
+		p.sample(name+"_bucket", float64(cum), slices.Concat(labels, []string{"le", strconv.FormatFloat(le, 'g', -1, 64)})...)
+	}
+	p.sample(name+"_bucket", float64(h.n), slices.Concat(labels, []string{"le", "+Inf"})...)
+	p.sample(name+"_sum", h.sum, labels...)
+	p.sample(name+"_count", float64(h.n), labels...)
 }
 
 var labelEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)

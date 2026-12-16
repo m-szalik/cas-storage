@@ -77,6 +77,8 @@ type Store struct {
 	tasks tasks
 	// restoring: a Restore is running.
 	restoring atomic.Bool
+	// dbm counts the commits of db.
+	dbm dbMetrics
 }
 
 // ObjectInfo describes a stored object.
@@ -106,10 +108,8 @@ func Open(root string) (*Store, error) {
 func New(root string, blobs Backend) (*Store, error) {
 	s := &Store{root: root, tmpDir: filepath.Join(root, "tmp"), defaultLoc: locLocal,
 		moveQ: make(chan string, moveQueueLen),
-		backends: map[uint8]*storeBackend{locLocal: {
-			BackendSpec: BackendSpec{Name: LocalBackend, Type: "fs", Backend: blobs, MinFree: DefaultMinFree},
-			loc:         locLocal,
-		}}}
+		backends: map[uint8]*storeBackend{locLocal: newStoreBackend(
+			BackendSpec{Name: LocalBackend, Type: "fs", Backend: blobs, MinFree: DefaultMinFree}, locLocal)}}
 	if err := mkdirAll(s.tmpDir); err != nil {
 		return nil, fmt.Errorf("cas: mkdir %s: %w", s.tmpDir, err)
 	}
@@ -167,7 +167,7 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 	}
 	// Flush to disk before the import so a crash cannot leave a partial
 	// object under its hash.
-	if err := tmp.Sync(); err != nil {
+	if err := s.syncStaged(tmp); err != nil {
 		_ = tmp.Close()
 		return "", 0, false, fmt.Errorf("cas: sync temp: %w", err)
 	}
@@ -202,7 +202,7 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 			return "", 0, false, err
 		}
 		rec := record{loc: locInline, gzip: gz, size: size, stored: int64(len(data)), mtime: now}
-		err = s.db.Batch(func(tx *bolt.Tx) error {
+		err = s.batch(func(tx *bolt.Tx) error {
 			if err := putInline(tx, hash, rec, data); err != nil {
 				return err
 			}
@@ -224,10 +224,10 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 	}
 	// Blob first, record second: a crash in between leaves an orphan blob,
 	// never a record without its blob.
-	if err := dst.Backend.Import(src, b, now); err != nil {
+	if err := dst.Import(src, b, now); err != nil {
 		return "", 0, false, err
 	}
-	err = s.db.Batch(func(tx *bolt.Tx) error {
+	err = s.batch(func(tx *bolt.Tx) error {
 		if err := putRecord(tx, hash, rec); err != nil {
 			return err
 		}
@@ -254,7 +254,7 @@ func (s *Store) touch(hash string, now time.Time) (found bool, err error) {
 	if _, found, err = s.record(hash); err != nil || !found {
 		return found, err
 	}
-	err = s.db.Batch(func(tx *bolt.Tx) error {
+	err = s.batch(func(tx *bolt.Tx) error {
 		r, ok, err := getRecord(tx, hash)
 		found = ok
 		if err != nil || !ok {
@@ -304,7 +304,7 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 		if err != nil {
 			return nil, ObjectInfo{}, err
 		}
-		r, bi, err := back.Backend.Open(Blob{Hash: hash, Gzip: rec.gzip})
+		r, bi, err := back.Open(Blob{Hash: hash, Gzip: rec.gzip})
 		if errors.Is(err, ErrNotFound) {
 			if attempt < 2 {
 				continue
@@ -346,7 +346,7 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 	}
 	// Record and labels first, blob second: a crash in between leaves an
 	// orphan blob, never a record without its blob.
-	err = s.db.Batch(func(tx *bolt.Tx) error {
+	err = s.batch(func(tx *bolt.Tx) error {
 		if err := putLabels(tx, hash, nil); err != nil {
 			return err
 		}
@@ -367,7 +367,7 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 	}
 	back, err := s.backend(rec.loc)
 	if err == nil {
-		err = back.Backend.Remove(Blob{Hash: hash, Gzip: rec.gzip})
+		err = back.Remove(Blob{Hash: hash, Gzip: rec.gzip})
 	}
 	if err != nil && !errors.Is(err, ErrNotFound) {
 		s.dirty.Store(true) // the next start collects it

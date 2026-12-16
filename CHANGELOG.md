@@ -7,6 +7,21 @@ Helm chart are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Metrics per backend: operations by result and their duration, bytes read
+  and written (`cas_backend_operations_total`,
+  `cas_backend_operation_duration_seconds`, `cas_backend_read_bytes_total`,
+  `cas_backend_written_bytes_total`); fsyncs of file-system backends
+  (`cas_backend_fsyncs_total`, `cas_backend_fsync_duration_seconds`); HTTP
+  requests and network traffic of `s3` and `cas` backends
+  (`cas_backend_http_requests_total`,
+  `cas_backend_http_request_duration_seconds`,
+  `cas_backend_network_sent_bytes_total`,
+  `cas_backend_network_received_bytes_total`). Commits of the catalog
+  database: `cas_db_commits_total`, `cas_db_commit_duration_seconds`.
+- `cascli metrics` shows a table of the backends and one of the database.
+
 ### Fixed
 
 - Container image build: the Dockerfile uses buildkit's built-in frontend

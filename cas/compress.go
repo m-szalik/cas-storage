@@ -82,7 +82,7 @@ func (s *Store) compressFile(in io.ReadSeeker, size int64, sync bool) (string, e
 		return "", nil
 	}
 	if sync {
-		if err := out.Sync(); err != nil {
+		if err := s.syncStaged(out); err != nil {
 			return "", err
 		}
 	}
@@ -165,7 +165,7 @@ func (s *Store) compressBlob(back *storeBackend, b Blob, size int64) (string, er
 	if size < minCompressSize || size > maxCompressSize {
 		return "", nil
 	}
-	r, _, err := back.Backend.Open(b)
+	r, _, err := back.Open(b)
 	if errors.Is(err, ErrNotFound) {
 		return "", nil
 	}
@@ -193,17 +193,17 @@ func (s *Store) swapToCompressed(hash, tmp string) (int64, error) {
 	if err != nil {
 		return 0, err
 	}
-	if err := back.Backend.Import(tmp, Blob{Hash: hash, Gzip: true}, rec.mtime); err != nil {
+	if err := back.Import(tmp, Blob{Hash: hash, Gzip: true}, rec.mtime); err != nil {
 		return 0, err
 	}
 	old := rec
 	rec.gzip, rec.stored = true, fi.Size()
-	if err := s.db.Batch(func(tx *bolt.Tx) error { return putRecord(tx, hash, rec) }); err != nil {
+	if err := s.batch(func(tx *bolt.Tx) error { return putRecord(tx, hash, rec) }); err != nil {
 		s.dirty.Store(true) // the gzip blob is an orphan now
 		return 0, err
 	}
 	s.counts.apply(&old, &rec)
-	if err := back.Backend.Remove(Blob{Hash: hash}); err != nil && !errors.Is(err, ErrNotFound) {
+	if err := back.Remove(Blob{Hash: hash}); err != nil && !errors.Is(err, ErrNotFound) {
 		s.dirty.Store(true)
 	}
 	return rec.stored, nil

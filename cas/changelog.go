@@ -89,7 +89,7 @@ func (s *Store) TrimLog(before time.Time) (int, error) {
 	total := 0
 	for {
 		var keys [][]byte
-		err := s.db.Update(func(tx *bolt.Tx) error {
+		err := s.update(func(tx *bolt.Tx) error {
 			keys = keys[:0]
 			b := tx.Bucket(logBucket)
 			c := b.Cursor()

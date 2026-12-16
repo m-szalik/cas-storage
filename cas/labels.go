@@ -85,7 +85,7 @@ func (s *Store) importLabelFiles(dir string) error {
 		return nil
 	}
 	var files, dirs []string
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *bolt.Tx) error {
 		return filepath.WalkDir(dir, func(p string, d fs.DirEntry, err error) error {
 			if err != nil {
 				return err
@@ -262,7 +262,7 @@ func (s *Store) updateLabels(hash string, change func(map[string]string) bool) e
 		return nil
 	}
 	changed := false
-	err = s.db.Batch(func(tx *bolt.Tx) error {
+	err = s.batch(func(tx *bolt.Tx) error {
 		changed = false
 		m, err := getLabels(tx, hash)
 		if err != nil {

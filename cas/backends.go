@@ -61,6 +61,16 @@ type PlainBackend interface {
 type storeBackend struct {
 	BackendSpec
 	loc uint8
+	m   *backendMetrics
+}
+
+// newStoreBackend answers the backend of spec at loc, with its metrics.
+func newStoreBackend(spec BackendSpec, loc uint8) *storeBackend {
+	b := &storeBackend{BackendSpec: spec, loc: loc, m: newBackendMetrics()}
+	if mb, ok := spec.Backend.(meteredBackend); ok {
+		mb.setMetrics(b.m)
+	}
+	return b
 }
 
 // plainOnly reports whether b keeps plain blobs only.
@@ -81,7 +91,7 @@ type rule struct {
 // on a backend no longer configured.
 func (s *Store) SetBackends(specs []BackendSpec, defaultName string, rules []Rule) error {
 	ids := map[string]uint8{}
-	err := s.db.Update(func(tx *bolt.Tx) error {
+	err := s.update(func(tx *bolt.Tx) error {
 		meta := tx.Bucket(metaBucket)
 		if v := meta.Get(metaBackends); v != nil {
 			if err := json.Unmarshal(v, &ids); err != nil {
@@ -124,7 +134,7 @@ func (s *Store) SetBackends(specs []BackendSpec, defaultName string, rules []Rul
 		if sp.Name == LocalBackend {
 			return fmt.Errorf("cas: backend name %q is reserved", LocalBackend)
 		}
-		b := &storeBackend{BackendSpec: sp, loc: ids[sp.Name]}
+		b := newStoreBackend(sp, ids[sp.Name])
 		s.backends[b.loc] = b
 		byName[sp.Name] = b
 	}
