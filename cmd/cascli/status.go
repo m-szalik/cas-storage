@@ -42,7 +42,46 @@ func printStatus(w io.Writer, url string, st cas.Status) error {
 	set := ns.Settings
 	line("settings", "compress=%v allow_delete=%v inline_max_size=%s max_upload_size=%s",
 		set.Compress, set.AllowDelete, humanBytes(set.InlineMaxSize), humanBytes(set.MaxUploadSize))
+	serverNow := st.Started.Add(time.Duration(st.UptimeSeconds) * time.Second) // no clock skew
+	name := "tasks"
+	if len(ns.Tasks) == 0 {
+		line(name, "none since start")
+	}
+	for _, t := range ns.Tasks {
+		line(name, "%s", taskLine(t, serverNow))
+		name = ""
+	}
 	return tw.Flush()
+}
+
+// taskLine describes a task: name, state, progress and time.
+func taskLine(t cas.TaskStatus, now time.Time) string {
+	s := fmt.Sprintf("%-17s  %-9s  ", t.Name, t.State)
+	if t.Total > 0 {
+		s += fmt.Sprintf("%d/%d objects (%d%%)", t.Items, t.Total, min(100, t.Items*100/t.Total))
+	} else {
+		s += fmt.Sprintf("%d objects", t.Items)
+	}
+	switch t.Name {
+	case "compress-existing":
+		s += fmt.Sprintf(", %d compressed, saved %s", t.Affected, humanBytes(t.Bytes))
+	case "collect-orphans":
+		s += fmt.Sprintf(", %d removed, freed %s", t.Affected, humanBytes(t.Bytes))
+	default:
+		s += ", " + humanBytes(t.Bytes) + " sent"
+	}
+	if t.Detail != "" {
+		s += ", " + t.Detail
+	}
+	if t.Finished != nil {
+		s += fmt.Sprintf(", took %s, finished %s", t.Finished.Sub(t.Started).Round(time.Second), t.Finished.UTC().Format(time.RFC3339))
+	} else {
+		s += fmt.Sprintf(", for %s", now.Sub(t.Started).Round(time.Second))
+	}
+	if t.Error != "" {
+		s += ": " + t.Error
+	}
+	return s
 }
 
 // humanBytes formats n in IEC units (KiB, MiB, ...).

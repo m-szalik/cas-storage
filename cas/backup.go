@@ -62,6 +62,7 @@ type Backup struct {
 	since uint64
 	token uint64
 	id    string
+	task  *task // while written
 }
 
 // NewBackup starts a full backup (since "") or an incremental one from the
@@ -100,13 +101,24 @@ func (b *Backup) Token() string { return fmt.Sprintf("%s-%d", b.id, b.token) }
 
 // WriteTo writes the backup of namespace to w as a tar stream; with blobs
 // false, objects stored as blobs (not inline) are left out.
-func (b *Backup) WriteTo(ctx context.Context, w io.Writer, namespace string, blobs bool) error {
-	tw := tar.NewWriter(w)
+func (b *Backup) WriteTo(ctx context.Context, w io.Writer, namespace string, blobs bool) (err error) {
 	m := BackupManifest{Format: BackupFormat, Namespace: namespace, Kind: "full",
 		Token: b.Token(), Created: time.Now().UTC(), Blobs: blobs}
-	if !b.full {
+	detail, total := "full", int64(0)
+	if b.full {
+		b.s.counts.mu.Lock()
+		total = b.s.counts.objects
+		b.s.counts.mu.Unlock()
+	} else {
 		m.Kind, m.Since = "incremental", fmt.Sprintf("%s-%d", b.id, b.since)
+		detail = "incremental since " + m.Since
 	}
+	if !blobs {
+		detail += ", without blobs"
+	}
+	b.task = b.s.tasks.start("backup", detail, total)
+	defer func() { b.task.end(err) }()
+	tw := tar.NewWriter(taskWriter{w, b.task})
 	data, err := json.MarshalIndent(m, "", "  ")
 	if err != nil {
 		return err
@@ -184,6 +196,7 @@ func (b *Backup) writeChanges(ctx context.Context, tw *tar.Writer, blobs bool) e
 // writeObject writes the object's content (when content, and it is inline or
 // blobs is set) and its labels. An object deleted meanwhile is skipped.
 func (b *Backup) writeObject(tw *tar.Writer, hash string, rec record, content, blobs bool) error {
+	b.task.update(func(st *TaskStatus) { st.Items++ })
 	if content && (blobs || rec.loc == locInline) {
 		r, info, err := b.s.Open(hash)
 		if errors.Is(err, ErrNotFound) {

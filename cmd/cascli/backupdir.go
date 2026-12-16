@@ -135,22 +135,25 @@ func backupToDir(ctx context.Context, c *client.Client, dir string, full bool, k
 		}
 		since = m.Token
 	}
-	body, token, err := c.Backup(ctx, since, blobs)
+	rc, token, err := c.Backup(ctx, since, blobs)
 	if since != "" && errors.Is(err, client.ErrBackupExpired) {
 		if _, err := fmt.Fprintln(errOut, "the server no longer has the changes since the last backup: taking a full backup"); err != nil {
 			return err
 		}
 		since = ""
-		body, token, err = c.Backup(ctx, "", blobs)
+		rc, token, err = c.Backup(ctx, "", blobs)
 	}
 	if err != nil {
 		return err
 	}
-	defer goutils.CloseQuietly(body)
+	defer goutils.CloseQuietly(rc)
+	body, endProgress := showProgress(errOut, rc)
 
 	if since != "" {
 		path := filepath.Join(last.dir, fmt.Sprintf("%04d-inc.tar", len(last.files)))
-		if err := saveBackup(body, path); err != nil {
+		err := saveBackup(body, path)
+		endProgress()
+		if err != nil {
 			return err
 		}
 		if token == since {
@@ -175,7 +178,9 @@ func backupToDir(ctx context.Context, c *client.Client, dir string, full bool, k
 		return err
 	}
 	path := filepath.Join(chainDir, "0000-full.tar")
-	if err := saveBackup(body, path); err != nil {
+	err = saveBackup(body, path)
+	endProgress()
+	if err != nil {
 		_ = os.Remove(chainDir)
 		return err
 	}

@@ -23,6 +23,7 @@ var version = "dev"
 
 func main() {
 	log := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(log) // the stores log their opening (catalog build) through it
 	cas.Version = version
 
 	root := goutils.Env("STORAGE_DIR", "/data")

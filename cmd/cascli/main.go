@@ -287,19 +287,24 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 			if fullBackup || cmd.Flags().Changed("keep") {
 				return errors.New("--full and --keep need --dir")
 			}
-			body, token, err := cl().Backup(cmd.Context(), since, !noBlobs)
+			rc, token, err := cl().Backup(cmd.Context(), since, !noBlobs)
 			if err != nil {
 				return err
 			}
-			defer goutils.CloseQuietly(body)
+			defer goutils.CloseQuietly(rc)
+			body, endProgress := showProgress(cmd.ErrOrStderr(), rc)
 			if backupOut == "" || backupOut == "-" {
-				if _, err := io.Copy(cmd.OutOrStdout(), body); err != nil {
+				_, err := io.Copy(cmd.OutOrStdout(), body)
+				endProgress()
+				if err != nil {
 					return err
 				}
 				_, err = fmt.Fprintln(cmd.ErrOrStderr(), "token:", token)
 				return err
 			}
-			if err := saveBackup(body, backupOut); err != nil {
+			err = saveBackup(body, backupOut)
+			endProgress()
+			if err != nil {
 				return err
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), token)

@@ -209,6 +209,9 @@ func (s *Store) buildCatalog() error {
 	}
 	var batch []entry
 	var plainDups []Blob // plain blobs that also have a gzip form
+	log := slog.Default()
+	start, lastLog := time.Now(), time.Now()
+	var blobs int
 	flush := func() error {
 		err := s.db.Update(func(tx *bolt.Tx) error {
 			for _, e := range batch {
@@ -242,6 +245,12 @@ func (s *Store) buildCatalog() error {
 			rec.size = n
 		}
 		batch = append(batch, entry{b.Hash, rec})
+		if blobs++; blobs == 1 {
+			log.Info("building the catalog from the blobs")
+		} else if time.Since(lastLog) >= 10*time.Second {
+			log.Info("building the catalog", "blobs", blobs, "dur", time.Since(start).String())
+			lastLog = time.Now()
+		}
 		if len(batch) == catalogBatch {
 			return flush()
 		}
@@ -257,6 +266,9 @@ func (s *Store) buildCatalog() error {
 	}
 	if err != nil {
 		return fmt.Errorf("cas: build catalog: %w", err)
+	}
+	if blobs > 0 {
+		log.Info("catalog built", "blobs", blobs, "dur", time.Since(start).String())
 	}
 	for _, b := range plainDups {
 		_ = s.blobs.Remove(b)
@@ -330,9 +342,11 @@ func (s *Store) CollectOrphans(ctx context.Context, log *slog.Logger) error {
 		return nil
 	}
 	start := time.Now()
+	k := s.tasks.start("collect-orphans", "", 0)
 	var removed int
 	var freed int64
 	err := s.blobs.Walk(ctx, func(b Blob, info BlobInfo) error {
+		defer k.update(func(st *TaskStatus) { st.Items, st.Affected, st.Bytes = st.Items+1, int64(removed), freed })
 		orphan, err := s.removeOrphan(b)
 		if err != nil {
 			log.Warn("collect orphan", "hash", b.Hash, "gzip", b.Gzip, "err", err)
@@ -350,6 +364,7 @@ func (s *Store) CollectOrphans(ctx context.Context, log *slog.Logger) error {
 	s.counts.orphansRemoved += int64(removed)
 	s.counts.orphansFreed += freed
 	s.counts.mu.Unlock()
+	k.end(err)
 	return err
 }
 

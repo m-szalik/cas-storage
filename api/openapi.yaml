@@ -572,7 +572,7 @@ components:
           format: int64
         namespace:
           type: object
-          required: [namespace, objects, database_bytes, change_log, orphans, settings]
+          required: [namespace, objects, database_bytes, change_log, orphans, settings, tasks]
           properties:
             namespace:
               type: string
@@ -656,6 +656,48 @@ components:
                 max_upload_size:
                   type: integer
                   format: int64
+            tasks:
+              type: array
+              description: Background tasks and backups of the namespace, in memory since start, running ones and the last finished run of each name.
+              items:
+                $ref: "#/components/schemas/Task"
+    Task:
+      type: object
+      required: [name, state, started, items, affected, bytes]
+      properties:
+        name:
+          type: string
+          description: compress-existing, collect-orphans or backup.
+        state:
+          type: string
+          enum: [running, done, failed, cancelled]
+        detail:
+          type: string
+          description: 'backup: full, or incremental since a token; ", without blobs".'
+        started:
+          type: string
+          format: date-time
+        finished:
+          type: string
+          format: date-time
+        items:
+          type: integer
+          format: int64
+          description: Objects processed (backup objects written).
+        total:
+          type: integer
+          format: int64
+          description: Objects to process, when known (compress-existing, full backup).
+        affected:
+          type: integer
+          format: int64
+          description: Objects compressed or removed.
+        bytes:
+          type: integer
+          format: int64
+          description: Bytes saved (compress-existing), freed (collect-orphans) or sent (backup).
+        error:
+          type: string
 
   responses:
     BadRequest:

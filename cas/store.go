@@ -62,6 +62,8 @@ type Store struct {
 	dirty atomic.Bool
 	// counts are the object counts for /status and /metrics.
 	counts counts
+	// tasks are the background tasks and backups, for /status.
+	tasks tasks
 }
 
 // ObjectInfo describes a stored object.

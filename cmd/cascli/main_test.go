@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -155,7 +156,7 @@ func TestCLIStatus(t *testing.T) {
 	url := testServer(t)
 	mustRun(t, url, "status data", "put", "-")
 	out := mustRun(t, url, "", "status")
-	for _, want := range []string{"namespace   t", "objects     1 (11 B)", "  inline    1 (11 B)", "inline_max_size=16.0 KiB"} {
+	for _, want := range []string{"namespace   t", "objects     1 (11 B)", "  inline    1 (11 B)", "inline_max_size=16.0 KiB", "tasks       none since start"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("status lacks %q:\n%s", want, out)
 		}
@@ -312,5 +313,37 @@ func TestCLICompletionNeedsNoServer(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "bash completion") {
 		t.Fatalf("completion printed %.80q", out.String())
+	}
+}
+
+func TestTaskLine(t *testing.T) {
+	start := time.Date(2026, 12, 16, 7, 0, 0, 0, time.UTC)
+	end := start.Add(90 * time.Second)
+	for _, c := range []struct {
+		task cas.TaskStatus
+		want string
+	}{
+		{cas.TaskStatus{Name: "compress-existing", State: "running", Started: start, Items: 50, Total: 200, Affected: 7, Bytes: 2048},
+			"compress-existing  running    50/200 objects (25%), 7 compressed, saved 2.0 KiB, for 10s"},
+		{cas.TaskStatus{Name: "backup", State: "failed", Detail: "full", Started: start, Finished: &end, Items: 3, Bytes: 10, Error: "broken pipe"},
+			"backup             failed     3 objects, 10 B sent, full, took 1m30s, finished 2026-12-16T07:01:30Z: broken pipe"},
+	} {
+		if got := taskLine(c.task, start.Add(10*time.Second)); got != c.want {
+			t.Errorf("taskLine = %q, want %q", got, c.want)
+		}
+	}
+}
+
+func TestProgress(t *testing.T) {
+	var w bytes.Buffer
+	if r, _ := showProgress(&w, strings.NewReader("x")); r == nil || isTerminal(&w) {
+		t.Fatal("progress on a non-terminal")
+	}
+	p := &progress{r: strings.NewReader(strings.Repeat("x", 3000)), w: &w, start: time.Now()}
+	if _, err := io.Copy(io.Discard, p); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(w.String(), "\r2.9 KiB, ") {
+		t.Fatalf("progress printed %q", w.String())
 	}
 }

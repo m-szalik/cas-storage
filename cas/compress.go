@@ -95,11 +95,20 @@ func (s *Store) compressFile(in io.ReadSeeker, size int64) (string, error) {
 // compress today. It is idempotent and safe to stop at any point: the gzip
 // blob is imported and cataloged before the plain one is removed (a crash in
 // between leaves the plain one as an orphan).
-func (s *Store) CompressExisting(ctx context.Context, log *slog.Logger) error {
+func (s *Store) CompressExisting(ctx context.Context, log *slog.Logger) (err error) {
 	start := time.Now()
+	s.counts.mu.Lock()
+	total := s.counts.objects
+	s.counts.mu.Unlock()
+	k := s.tasks.start("compress-existing", "", total)
 	var scanned, compressed int
 	var before, after int64
-	err := s.walkRecords(ctx, func(hash string, rec record) error {
+	defer func() {
+		k.update(func(st *TaskStatus) { st.Affected, st.Bytes = int64(compressed), before-after })
+		k.end(err)
+	}()
+	err = s.walkRecords(ctx, func(hash string, rec record) error {
+		k.update(func(st *TaskStatus) { st.Items, st.Affected, st.Bytes = st.Items+1, int64(compressed), before-after })
 		if rec.gzip {
 			return nil
 		}

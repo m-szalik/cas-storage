@@ -85,8 +85,9 @@ type NamespaceStatus struct {
 		Removed    int64      `json:"removed"`
 		FreedBytes int64      `json:"freed_bytes"`
 	} `json:"orphans"`
-	Volume   *Volume  `json:"volume,omitempty"` // nil where the platform cannot tell
-	Settings Settings `json:"settings"`
+	Volume   *Volume      `json:"volume,omitempty"` // nil where the platform cannot tell
+	Settings Settings     `json:"settings"`
+	Tasks    []TaskStatus `json:"tasks"` // running, and the last finished run of each
 }
 
 // Usage is a number of objects and the bytes they take as stored.
@@ -161,5 +162,6 @@ func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatu
 	}
 	st.Settings = Settings{Compress: s.Compress, AllowDelete: allowDelete,
 		InlineMaxSize: s.InlineMaxSize, MaxUploadSize: s.MaxUploadSize}
+	st.Tasks = s.tasks.snapshot()
 	return st, err
 }

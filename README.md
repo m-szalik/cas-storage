@@ -30,7 +30,7 @@ before; every route works on the key's namespace only.
 | `DELETE` | `/objects/{hash}/labels/{key}` | `LABEL` | removes the label; `204` (also when it was not set); `404` if absent |
 | `GET` | `/objects?label=k=v&label=k2` | `READ` | `200 {"hashes":[...]}`, sorted: objects carrying every given label (`label=k` matches any value); at least one `label` required |
 | `GET` | `/backup?since=<token>&blobs=false` | `BACKUP` | tar stream of the namespace: full, or incremental since the token of an earlier backup (see [Backup](#backup)); `X-Backup-Token` is the next `since`; `410` for a token too old |
-| `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size, change log, last orphan collection, volume, settings |
+| `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size, change log, last orphan collection, volume, settings, tasks (background compression, orphan collection and backups: running ones with their progress, and the last finished run of each) |
 | `GET` | `/metrics` | `STATUS` | Prometheus text: the namespace's and the instance-wide metrics (all namespaces without a key on `METRICS_ADDR`) |
 | `GET` | `/healthz` | none | liveness |
 
@@ -125,6 +125,10 @@ keeps no file. After a full backup only the newest `--keep` chains stay
 (default 2, the new one included). `cascli restore --dir <dir>` applies the
 whole newest chain. Two runs on one directory at once are not guarded
 against.
+
+On a terminal, `cascli backup` shows its progress (bytes, rate, time) on
+stderr; `cascli status` lists the backups being written, with the objects
+and bytes sent so far.
 
 ### Compression
 
@@ -251,7 +255,7 @@ cascli restore full.tar inc-1.tar                          # into the key's name
 cascli backup --dir /backups/docs                          # next backup of the chain (cron)
 cascli backup --dir /backups/docs --full --keep 3          # new chain, keep 3
 cascli restore --dir /backups/docs                         # whole newest chain
-cascli status                                              # or --json
+cascli status                                              # or --json; includes running tasks
 cascli metrics                                             # tables; --raw: Prometheus text
 ```
 

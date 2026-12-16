@@ -176,6 +176,29 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 			p.sample("cas_volume_bytes", float64(v.FreeBytes), "namespace", s.name, "kind", "free")
 		}
 	}
+	p.family("cas_tasks_running", "gauge", "Background tasks and backups running, by task.")
+	for _, s := range stats {
+		running := map[string]int{}
+		for _, t := range s.st.Tasks {
+			running[t.Name] += 0 // finished runs show the task at 0
+			if t.State == "running" {
+				running[t.Name]++
+			}
+		}
+		for _, name := range sortedKeys(running) {
+			p.sample("cas_tasks_running", float64(running[name]), "namespace", s.name, "task", name)
+		}
+	}
+	p.family("cas_task_progress_ratio", "gauge", "Share of the objects done by a running task that knows its total (the oldest run of a task).")
+	for _, s := range stats {
+		seen := map[string]bool{}
+		for _, t := range s.st.Tasks {
+			if t.State == "running" && t.Total > 0 && !seen[t.Name] {
+				seen[t.Name] = true
+				p.sample("cas_task_progress_ratio", min(1, float64(t.Items)/float64(t.Total)), "namespace", s.name, "task", t.Name)
+			}
+		}
+	}
 }
 
 // promWriter writes families and samples, keeping only the samples without
