@@ -1,7 +1,8 @@
-# syntax=docker/dockerfile:1
+# syntax=mirror.gcr.io/docker/dockerfile:1
 # The build runs on the builder's platform and cross-compiles, so multi-arch
 # images need no emulation.
-FROM --platform=$BUILDPLATFORM golang:1.25 AS build
+# Docker Hub images come through mirror.gcr.io: CI runners hit its pull limits.
+FROM --platform=$BUILDPLATFORM mirror.gcr.io/library/golang:1.25 AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
