@@ -260,7 +260,9 @@ keys:
 ### Backends
 
 Object files may live on several backends, e.g. volumes on different disks;
-rules move objects between them by their labels, in the background.
+rules move objects between them by their labels, in the background. Objects
+can be mirrored to more backends, and a backend can have a fallback that
+takes new objects while it is unavailable.
 
 ```yaml
 backends:
@@ -275,6 +277,7 @@ backends:
     path_style: true                                    # bucket in the path (MinIO, Ceph)
     access_key_env: S3_ACCESS_KEY                       # names of environment variables
     secret_key_env: S3_SECRET_KEY
+    fallback: local                                     # new objects go there while cold is unavailable
   remote:                                               # another cas-storage server
     type: cas
     url: https://cas2.example:8080
@@ -288,11 +291,14 @@ mover:
 namespaces:
   docs:
     backend: archive        # optional, overrides default_backend
+    mirror: [cold]          # optional: extra copies of every object there
     rules:                  # the first that matches wins
       - labels: {tier: archive}           # every label must match
         backend: archive
+        mirror: [cold, remote]            # replaces the namespace's mirror for these
       - labels: {kind: video, year: ""}   # "" = any value
         backend: archive
+        mirror: []                        # no copies of these
 ```
 
 1. Where an object belongs: the backend of the first rule its labels match,
@@ -348,6 +354,31 @@ namespaces:
    | `cas_backend_http_requests_total{method,code}`, `cas_backend_http_request_duration_seconds{method}` | `s3`, `cas` | requests by status code (`error`: no answer: network, TLS, timeout), time to the response headers |
    | `cas_backend_network_sent_bytes_total`, `cas_backend_network_received_bytes_total` | `s3`, `cas` | request and response body bytes |
    | `cas_db_commits_total`, `cas_db_commit_duration_seconds` | catalog database | commits of `store.db` (inline objects included), each with its fsyncs, from the first change to the end |
+12. Mirror: `mirror` of a namespace names backends keeping an extra copy of
+   each object besides where it belongs; a rule's `mirror` replaces it for
+   the objects the rule places (`[]`: none), a rule without one keeps it.
+   Inline objects are mirrored too, as files. The mover adds the copies
+   (new objects right after they are stored) and removes those no longer
+   wanted; a mirror that cannot take a copy pauses it like a move. Reads use
+   the object's own copy and a mirror copy only when that fails. When a rule
+   moves an object onto one of its mirrors, the mirror copy becomes its own
+   copy. A drained backend keeps no copies; a backend holding copies cannot
+   be removed from the config, like one holding objects.
+13. Fallback: `fallback` of a backend names the backend new objects (`PUT
+   /objects`, `POST /restore`) go to while it fails to take them: any error
+   but a refusal of that object (network, TLS, timeout, `5xx`, `min_free`).
+   After a failure new objects skip it for 30 seconds. The mover moves them
+   to their backend once it takes objects again (until then it pauses and
+   retries every 5 minutes). When the fallback is also a mirror, the object
+   stays there as the mirror copy. The fallback may not be the backend itself
+   or a drained one; mirrors have no fallback (a mirror that is down gets its
+   copies later).
+14. `cascli status` shows the mirror copies, the objects waiting on a
+   fallback, and per backend its fallback and whether it is `unavailable`;
+   `cascli find` shows an object's storage as `cold+archive` (on `cold`,
+   mirrored to `archive`), with `!` while it is on a fallback. Metrics:
+   `cas_mirror_copies`, `cas_mirror_stored_bytes`, `cas_fallback_objects`;
+   `cas_backend_objects` counts the mirror copies on a backend too.
 
 Objects stored before namespaces existed sit in `<STORAGE_DIR>/objects`; to
 keep serving them, give one namespace `path: <STORAGE_DIR>`. A namespace path

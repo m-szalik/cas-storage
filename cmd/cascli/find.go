@@ -31,6 +31,12 @@ func printObject(w io.Writer, e cas.ObjectEntry) error {
 	if e.Backend != "" {
 		storage = e.Backend
 	}
+	if e.Fallback {
+		storage += "!"
+	}
+	for _, m := range e.Mirrors {
+		storage += "+" + m
+	}
 	_, err := fmt.Fprintf(w, objectRow, e.Hash, humanBytes(e.Size), humanBytes(e.StoredSize), storage, gz,
 		e.LastPut.UTC().Format(time.RFC3339), strings.Join(labels, ","))
 	return err

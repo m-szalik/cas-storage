@@ -39,7 +39,7 @@ func moverStore(t *testing.T, root string) (*Store, *FSBackend, plainMem) {
 	err = s.SetBackends([]BackendSpec{
 		{Name: "archive", Type: "fs", Backend: archive},
 		{Name: "plain", Type: "mem", Backend: plain},
-	}, "", []Rule{
+	}, "", nil, []Rule{
 		{Labels: map[string]string{"tier": "archive"}, Backend: "archive"},
 		{Labels: map[string]string{"tier": "plain"}, Backend: "plain"},
 	})
@@ -189,7 +189,7 @@ func TestDrainAndDefaultBackend(t *testing.T) {
 	}
 	s.InlineMaxSize = 0
 	old, _ := NewFSBackend(filepath.Join(root, "..", "old"))
-	if err := s.SetBackends([]BackendSpec{{Name: "old", Type: "fs", Backend: old}}, "old", nil); err != nil {
+	if err := s.SetBackends([]BackendSpec{{Name: "old", Type: "fs", Backend: old}}, "old", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	h, _, _, _ := s.Put(strings.NewReader("on the default backend"))
@@ -200,14 +200,14 @@ func TestDrainAndDefaultBackend(t *testing.T) {
 
 	// Dropping a backend that holds objects is refused.
 	s, _ = Open(root)
-	if err := s.SetBackends(nil, "", nil); err == nil || !strings.Contains(err.Error(), "old holds 1 objects") {
+	if err := s.SetBackends(nil, "", nil, nil); err == nil || !strings.Contains(err.Error(), "old holds 1 objects") {
 		t.Fatalf("SetBackends without old = %v", err)
 	}
-	if err := s.SetBackends([]BackendSpec{{Name: "old", Type: "fs", Backend: old, Drain: true}}, "old", nil); err == nil {
+	if err := s.SetBackends([]BackendSpec{{Name: "old", Type: "fs", Backend: old, Drain: true}}, "old", nil, nil); err == nil {
 		t.Fatal("a drained default backend accepted")
 	}
 	// Drained, it is emptied.
-	if err := s.SetBackends([]BackendSpec{{Name: "old", Type: "fs", Backend: old, Drain: true}}, "", nil); err != nil {
+	if err := s.SetBackends([]BackendSpec{{Name: "old", Type: "fs", Backend: old, Drain: true}}, "", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.moveAll(context.Background(), log); err != nil {
@@ -219,7 +219,7 @@ func TestDrainAndDefaultBackend(t *testing.T) {
 	_ = s.Close()
 	s, _ = Open(root)
 	defer func() { _ = s.Close() }()
-	if err := s.SetBackends(nil, "", nil); err != nil {
+	if err := s.SetBackends(nil, "", nil, nil); err != nil {
 		t.Fatalf("dropping an empty backend: %v", err)
 	}
 }

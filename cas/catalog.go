@@ -58,21 +58,27 @@ var (
 
 // record is an object's catalog entry.
 type record struct {
-	loc    uint8
-	gzip   bool  // stored gzipped
-	size   int64 // uncompressed length, what clients see
-	stored int64 // stored length
-	mtime  time.Time
+	loc  uint8
+	gzip bool // stored gzipped
+	// fallback: written to the fallback of the backend it belongs on, which
+	// was unavailable; the mover moves it there.
+	fallback bool
+	size     int64 // uncompressed length, what clients see
+	stored   int64 // stored length
+	mtime    time.Time
 }
 
-// encode lays r out as: version, loc, flags (bit 0 gzip), size, stored,
+// encode lays r out as: version, loc, flags (bit 0 gzip, bit 1 fallback), size, stored,
 // mtime (Unix nanoseconds); integers big endian.
 func (r record) encode() []byte {
 	b := make([]byte, recordLen)
 	b[0] = catalogVersion
 	b[1] = r.loc
 	if r.gzip {
-		b[2] = 1
+		b[2] |= 1
+	}
+	if r.fallback {
+		b[2] |= 2
 	}
 	binary.BigEndian.PutUint64(b[3:], uint64(r.size))
 	binary.BigEndian.PutUint64(b[11:], uint64(r.stored))
@@ -85,11 +91,12 @@ func decodeRecord(b []byte) (record, error) {
 		return record{}, fmt.Errorf("cas: bad catalog record (%d bytes)", len(b))
 	}
 	return record{
-		loc:    b[1],
-		gzip:   b[2]&1 != 0,
-		size:   int64(binary.BigEndian.Uint64(b[3:])),
-		stored: int64(binary.BigEndian.Uint64(b[11:])),
-		mtime:  time.Unix(0, int64(binary.BigEndian.Uint64(b[19:]))),
+		loc:      b[1],
+		gzip:     b[2]&1 != 0,
+		fallback: b[2]&2 != 0,
+		size:     int64(binary.BigEndian.Uint64(b[3:])),
+		stored:   int64(binary.BigEndian.Uint64(b[11:])),
+		mtime:    time.Unix(0, int64(binary.BigEndian.Uint64(b[19:]))),
 	}, nil
 }
 
@@ -152,7 +159,7 @@ func (s *Store) openDB(root string) error {
 		return fmt.Errorf("cas: open %s: %w", path, err)
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{labelsBucket, indexBucket, objectsBucket, blobsBucket, metaBucket} {
+		for _, b := range [][]byte{labelsBucket, indexBucket, objectsBucket, blobsBucket, metaBucket, copiesBucket} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -377,9 +384,9 @@ func (s *Store) CollectOrphans(ctx context.Context, log *slog.Logger) error {
 	return err
 }
 
-// removeOrphan removes b from back when no record names it there, under its
-// hash's lock (a Put or a move may be between its import and its commit),
-// and reports whether it did.
+// removeOrphan removes b from back when no record or mirror copy names it
+// there, under its hash's lock (a Put or a move may be between its import
+// and its commit), and reports whether it did.
 func (s *Store) removeOrphan(back *storeBackend, b Blob) (bool, error) {
 	defer s.lock(b.Hash)()
 	rec, found, err := s.record(b.Hash)
@@ -387,6 +394,13 @@ func (s *Store) removeOrphan(back *storeBackend, b Blob) (bool, error) {
 		return false, err
 	}
 	if found && rec.loc == back.loc && rec.gzip == b.Gzip {
+		return false, nil
+	}
+	cs, err := s.copies(b.Hash)
+	if err != nil {
+		return false, err
+	}
+	if c, ok := copyAt(cs, back.loc); ok && c.gzip == b.Gzip {
 		return false, nil
 	}
 	if err := back.Remove(b); err != nil && !errors.Is(err, ErrNotFound) {

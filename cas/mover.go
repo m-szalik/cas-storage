@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -93,9 +94,13 @@ func (lr limitedReader) Read(p []byte) (int, error) {
 
 // notifyLabels tells the mover that hash's labels changed.
 func (s *Store) notifyLabels(hash string) {
-	if len(s.rules) == 0 {
-		return
+	if len(s.rules) > 0 {
+		s.notifyMove(hash)
 	}
+}
+
+// notifyMove tells the mover to look at hash.
+func (s *Store) notifyMove(hash string) {
 	select {
 	case s.moveQ <- hash:
 	default:
@@ -156,9 +161,10 @@ func (s *Store) moveAll(ctx context.Context, log *slog.Logger) (err error) {
 	})
 }
 
-// moveChanged moves the objects of batch that are not where they belong.
+// moveChanged moves the objects of batch (new, relabelled) that are not
+// where they belong.
 func (s *Store) moveChanged(ctx context.Context, log *slog.Logger, batch map[string]bool) (err error) {
-	k := s.tasks.start("move-objects", "label changes", int64(len(batch)))
+	k := s.tasks.start("move-objects", "new and relabelled objects", int64(len(batch)))
 	defer func() { k.end(err) }()
 	for _, hash := range sortedKeys(batch) {
 		if err := ctx.Err(); err != nil {
@@ -172,28 +178,28 @@ func (s *Store) moveChanged(ctx context.Context, log *slog.Logger, batch map[str
 	return nil
 }
 
-// moveIfMisplaced moves hash where it belongs. A backend that cannot take it
-// pauses the task until it can (or ctx is done); an object that cannot be
-// moved for good is skipped, counted as failed.
+// moveIfMisplaced brings hash where it belongs, step by step (see
+// reconcile). A backend that cannot take it pauses the task until it can (or
+// ctx is done); an object that cannot be moved for good is skipped, counted
+// as failed.
 func (s *Store) moveIfMisplaced(ctx context.Context, log *slog.Logger, k *task, hash string) error {
-	for {
-		rec, to, err := s.misplaced(hash)
-		if err != nil || to == rec.loc {
-			return err
-		}
-		err = s.moveObject(ctx, hash, rec, to)
+	for steps := 0; ; {
+		changed, bytes, to, from, err := s.reconcile(ctx, hash)
 		switch {
+		case err == nil && !changed, steps >= maxMoveSteps:
+			return nil // where it belongs; or changing meanwhile, for the next scan
 		case err == nil:
+			steps++
 			k.update(func(st *TaskStatus) {
 				st.Affected++
-				st.Bytes += rec.stored
+				st.Bytes += bytes
 				st.State, st.Error = "running", ""
 			})
-			return nil
+			continue
 		case ctx.Err() != nil:
 			return ctx.Err()
 		case errors.Is(err, ErrPermanent), errors.Is(err, errBlobMissing):
-			log.Warn("move object", "hash", hash, "from", s.locName(rec.loc), "to", s.locName(to), "err", err)
+			log.Warn("move object", "hash", hash, "from", s.locName(from), "to", s.locName(to), "err", err)
 			k.update(func(st *TaskStatus) { st.Failed++ })
 			return nil
 		}
@@ -213,101 +219,229 @@ func (s *Store) moveIfMisplaced(ctx context.Context, log *slog.Logger, k *task, 
 	}
 }
 
-// misplaced answers hash's record and where it belongs (rec.loc when it is
-// there, or when it is gone).
-func (s *Store) misplaced(hash string) (rec record, to uint8, err error) {
+// place is where an object is and where it belongs.
+type place struct {
+	rec     record
+	found   bool
+	copies  []blobCopy
+	to      uint8   // where its primary copy belongs
+	mirrors []uint8 // the backends its mirror copies belong on
+}
+
+// misplaced answers where hash is and where it belongs.
+func (s *Store) misplaced(hash string) (p place, err error) {
 	err = s.db.View(func(tx *bolt.Tx) error {
-		var found bool
-		if rec, found, err = getRecord(tx, hash); err != nil || !found {
-			to = rec.loc
+		if p.rec, p.found, err = getRecord(tx, hash); err != nil || !p.found {
+			return err
+		}
+		if p.copies, err = getCopies(tx, hash); err != nil {
 			return err
 		}
 		labels, err := getLabels(tx, hash)
 		if err != nil {
 			return err
 		}
-		to = s.placement(rec.size, labels)
+		p.to, p.mirrors = s.placement(p.rec.size, labels)
 		return nil
 	})
-	return rec, to, err
+	return p, err
+}
+
+// reconcile takes one step to bring hash where it belongs and reports
+// whether it changed anything (false: it is where it belongs, or gone), the
+// bytes it copied, and the locations of the step (for errors). In order:
+// the primary copy goes where it belongs (an existing mirror copy there is
+// promoted; the old primary stays as a mirror copy when one belongs there),
+// the fallback mark goes, a missing mirror copy is added, an unwanted one is
+// removed.
+func (s *Store) reconcile(ctx context.Context, hash string) (changed bool, bytes int64, to, from uint8, err error) {
+	p, err := s.misplaced(hash)
+	if err != nil || !p.found {
+		return false, 0, 0, 0, err
+	}
+	rec := p.rec
+	keepOld := rec.loc != locInline && slices.Contains(p.mirrors, rec.loc)
+	if rec.loc != p.to {
+		if c, ok := copyAt(p.copies, p.to); ok {
+			return true, 0, p.to, rec.loc, s.promote(hash, rec, c, keepOld)
+		}
+		return true, rec.stored, p.to, rec.loc, s.moveObject(ctx, hash, rec, p.to, keepOld)
+	}
+	if rec.fallback {
+		return true, 0, rec.loc, rec.loc, s.clearFallback(hash, rec)
+	}
+	for _, m := range p.mirrors {
+		if _, ok := copyAt(p.copies, m); !ok {
+			return true, rec.stored, m, rec.loc, s.addCopy(ctx, hash, rec, m)
+		}
+	}
+	for _, c := range p.copies {
+		if c.loc == rec.loc || !slices.Contains(p.mirrors, c.loc) {
+			return true, 0, c.loc, c.loc, s.removeCopy(hash, c)
+		}
+	}
+	return false, 0, 0, 0, nil
+}
+
+// staged is a copy of an object's stored bytes, ready for a backend (a
+// staged file) or inline (data).
+type staged struct {
+	gz     bool
+	stored int64
+	data   []byte // for inline
+	tmp    string // the staged file
+}
+
+// remove removes the staged file; a no-op after its import.
+func (st staged) remove() {
+	if st.tmp != "" {
+		_ = os.Remove(st.tmp)
+	}
+}
+
+// stage copies the stored bytes of hash, as rec describes them (or of a
+// mirror copy, when they cannot be read), for loc to (decompressed for a
+// backend keeping plain blobs only), through the rate limit.
+func (s *Store) stage(ctx context.Context, hash string, rec record, to uint8) (staged, error) {
+	src, err := s.openStored(hash, rec)
+	st := staged{gz: rec.gzip}
+	if err != nil {
+		cs, cerr := s.copies(hash)
+		if cerr != nil {
+			return staged{}, cerr
+		}
+		for _, c := range cs {
+			if c.loc == to {
+				continue
+			}
+			if r, cerr := s.openStored(hash, record{loc: c.loc, gzip: c.gzip}); cerr == nil {
+				src, st.gz, err = r, c.gzip, nil
+				break
+			}
+		}
+		if err != nil {
+			return staged{}, err
+		}
+	}
+	defer goutils.CloseQuietly(src)
+	var r io.Reader = src
+	if to == locInline {
+		if st.data, err = io.ReadAll(r); err != nil {
+			return staged{}, err
+		}
+		st.stored = int64(len(st.data))
+		return st, nil
+	}
+	dst, err := s.backend(to)
+	if err != nil {
+		return staged{}, err
+	}
+	if st.gz && dst.plainOnly() {
+		zr, err := gzip.NewReader(src)
+		if err != nil {
+			return staged{}, fmt.Errorf("%w: %v", errBlobMissing, err)
+		}
+		r, st.gz = zr, false
+	}
+	r = limitedReader{ctx, r, s.limiter}
+	f, err := os.CreateTemp(s.tmpDir, "move-*")
+	if err != nil {
+		return staged{}, err
+	}
+	st.tmp = f.Name()
+	st.stored, err = io.Copy(f, r)
+	if err == nil {
+		err = s.syncStaged(f)
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err != nil {
+		st.remove()
+		return staged{}, err
+	}
+	return st, nil
+}
+
+// importStaged imports st as hash's blob on loc to, unless that would go
+// below its min_free.
+func (s *Store) importStaged(hash string, st staged, to uint8, mtime time.Time) error {
+	dst := s.backends[to]
+	if err := dst.checkSpace(st.stored); err != nil {
+		return err
+	}
+	return dst.Import(st.tmp, Blob{Hash: hash, Gzip: st.gz}, mtime)
+}
+
+// checkSpace answers ErrNoSpace when a backend keeping min_free free cannot
+// take n more bytes.
+func (b *storeBackend) checkSpace(n int64) error {
+	if vb, ok := b.Backend.(VolumeBackend); ok && b.MinFree > 0 {
+		if _, free, ok := vb.Volume(); ok && free-n < b.MinFree {
+			err := fmt.Errorf("%w: %s free, %s wanted", ErrNoSpace, fmtBytes(free), fmtBytes(n+b.MinFree))
+			b.noteWrite(err)
+			return err
+		}
+	}
+	return nil
+}
+
+// dropBlob removes a blob that is not (or no longer) the object's; a
+// failure leaves it to the next start's orphan collection.
+func (s *Store) dropBlob(loc uint8, b Blob) {
+	if loc == locInline {
+		return
+	}
+	back, err := s.backend(loc)
+	if err == nil {
+		err = back.Remove(b)
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
+		s.dirty.Store(true) // the next start collects it
+	}
 }
 
 // moveObject moves the object hash, as rec describes it, to loc to: it
-// copies its stored bytes there (decompressed for a backend keeping plain
-// blobs only), switches its record when it did not change meanwhile, then
-// removes the old copy. A crash in between leaves an orphan, never an object
-// without its bytes.
-func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint8) error {
-	src, err := s.openStored(hash, rec)
+// copies its stored bytes there, switches its record when it did not change
+// meanwhile, then removes the old copy, or keeps it as a mirror copy with
+// keepOld. A crash in between leaves an orphan, never an object without its
+// bytes.
+func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint8, keepOld bool) error {
+	st, err := s.stage(ctx, hash, rec, to)
 	if err != nil {
 		return err
 	}
-	defer goutils.CloseQuietly(src)
-	gz := rec.gzip
-	var r io.Reader = src
+	defer st.remove()
+	gz, stored, data := st.gz, st.stored, st.data
 	if to != locInline {
-		dst, err := s.backend(to)
-		if err != nil {
-			return err
-		}
-		if gz && dst.plainOnly() {
-			zr, err := gzip.NewReader(src)
-			if err != nil {
-				return fmt.Errorf("%w: %v", errBlobMissing, err)
-			}
-			r, gz = zr, false
-		}
-		r = limitedReader{ctx, r, s.limiter}
-	}
-
-	var data []byte // the inline bytes
-	var tmp string  // the staged file
-	var stored int64
-	if to == locInline {
-		if data, err = io.ReadAll(r); err != nil {
-			return err
-		}
-		stored = int64(len(data))
-	} else {
-		f, err := os.CreateTemp(s.tmpDir, "move-*")
-		if err != nil {
-			return err
-		}
-		tmp = f.Name()
-		defer func() { _ = os.Remove(tmp) }() // no-op after a successful import
-		n, err := io.Copy(f, r)
-		if err == nil {
-			err = s.syncStaged(f)
-		}
-		if cerr := f.Close(); err == nil {
-			err = cerr
-		}
-		if err != nil {
-			return err
-		}
-		stored = n
+		// The new blob is no orphan until its record is switched.
 		s.collecting.RLock()
 		defer s.collecting.RUnlock()
-		dst := s.backends[to]
-		if vb, ok := dst.Backend.(VolumeBackend); ok && dst.MinFree > 0 {
-			if _, free, ok := vb.Volume(); ok && free-stored < dst.MinFree {
-				return fmt.Errorf("%w: %s free, %s wanted", ErrNoSpace, fmtBytes(free), fmtBytes(stored+dst.MinFree))
-			}
-		}
-		if err := dst.Import(tmp, Blob{Hash: hash, Gzip: gz}, rec.mtime); err != nil {
+		if err := s.importStaged(hash, st, to, rec.mtime); err != nil {
 			return err
 		}
 	}
-
 	unlock := s.lock(hash)
 	cur, found, err := s.record(hash)
 	if err == nil && (!found || cur.loc != rec.loc || cur.gzip != rec.gzip) {
 		err = errMoveRaced
 	}
+	var oldCopies, newCopies []blobCopy
 	if err == nil {
 		next := cur
-		next.loc, next.gzip, next.stored = to, gz, stored
+		next.loc, next.gzip, next.stored, next.fallback = to, gz, stored, false
 		err = s.batch(func(tx *bolt.Tx) error {
+			cs, err := getCopies(tx, hash)
+			if err != nil {
+				return err
+			}
+			oldCopies, newCopies = cs, withoutCopy(cs, to)
+			if keepOld {
+				newCopies = append(newCopies, blobCopy{loc: cur.loc, gzip: cur.gzip, stored: cur.stored})
+			}
+			if err := putCopies(tx, hash, newCopies); err != nil {
+				return err
+			}
 			if rec.loc == locInline {
 				if err := tx.Bucket(blobsBucket).Delete(hashKey(hash)); err != nil {
 					return err
@@ -320,28 +454,181 @@ func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint
 		})
 		if err == nil {
 			s.counts.apply(&cur, &next)
+			s.counts.applyCopies(oldCopies, newCopies)
 		}
 	}
 	unlock()
 	if err != nil {
 		if to != locInline {
-			// The copy is not (or no longer) the object's: drop it.
-			if rerr := s.backends[to].Remove(Blob{Hash: hash, Gzip: gz}); rerr != nil && !errors.Is(rerr, ErrNotFound) {
-				s.dirty.Store(true)
-			}
+			s.dropBlob(to, Blob{Hash: hash, Gzip: gz}) // the copy is not the object's
 		}
 		if errors.Is(err, errMoveRaced) {
 			return nil // changed meanwhile; the next scan looks again
 		}
 		return err
 	}
-	if rec.loc != locInline {
-		if err := s.backends[rec.loc].Remove(Blob{Hash: hash, Gzip: rec.gzip}); err != nil && !errors.Is(err, ErrNotFound) {
-			s.dirty.Store(true) // the next start collects it
-		}
+	if !keepOld {
+		s.dropBlob(rec.loc, Blob{Hash: hash, Gzip: rec.gzip})
+	}
+	// A mirror copy on to (replaced by the new primary) is gone too, unless
+	// it is the very blob.
+	if c, ok := copyAt(oldCopies, to); ok && c.gzip != gz {
+		s.dropBlob(to, c.blob(hash))
 	}
 	return nil
 }
+
+// promote makes the mirror copy c the object's primary copy; the old primary
+// stays as a mirror copy with keepOld, else it is removed.
+func (s *Store) promote(hash string, rec record, c blobCopy, keepOld bool) error {
+	unlock := s.lock(hash)
+	cur, found, err := s.record(hash)
+	if err == nil && (!found || cur.loc != rec.loc || cur.gzip != rec.gzip) {
+		err = errMoveRaced
+	}
+	var oldCopies, newCopies []blobCopy
+	next := cur
+	if err == nil {
+		next.loc, next.gzip, next.stored, next.fallback = c.loc, c.gzip, c.stored, false
+		err = s.batch(func(tx *bolt.Tx) error {
+			cs, err := getCopies(tx, hash)
+			if err != nil {
+				return err
+			}
+			if _, ok := copyAt(cs, c.loc); !ok {
+				return errMoveRaced
+			}
+			oldCopies, newCopies = cs, withoutCopy(cs, c.loc)
+			if keepOld {
+				newCopies = append(newCopies, blobCopy{loc: cur.loc, gzip: cur.gzip, stored: cur.stored})
+			}
+			if err := putCopies(tx, hash, newCopies); err != nil {
+				return err
+			}
+			if cur.loc == locInline {
+				if err := tx.Bucket(blobsBucket).Delete(hashKey(hash)); err != nil {
+					return err
+				}
+			}
+			return putRecord(tx, hash, next)
+		})
+	}
+	if err == nil {
+		s.counts.apply(&cur, &next)
+		s.counts.applyCopies(oldCopies, newCopies)
+	}
+	unlock()
+	if errors.Is(err, errMoveRaced) {
+		return nil
+	}
+	if err == nil && !keepOld {
+		s.dropBlob(cur.loc, Blob{Hash: hash, Gzip: cur.gzip})
+	}
+	return err
+}
+
+// clearFallback removes the fallback mark of an object that is where it
+// belongs.
+func (s *Store) clearFallback(hash string, rec record) error {
+	defer s.lock(hash)()
+	var old, next record
+	changed := false
+	err := s.batch(func(tx *bolt.Tx) error {
+		cur, found, err := getRecord(tx, hash)
+		if err != nil || !found || !cur.fallback || cur.loc != rec.loc {
+			changed = false
+			return err
+		}
+		old, next, changed = cur, cur, true
+		next.fallback = false
+		return putRecord(tx, hash, next)
+	})
+	if err == nil && changed {
+		s.counts.apply(&old, &next)
+	}
+	return err
+}
+
+// addCopy adds a mirror copy of hash, as rec describes it, on loc to.
+func (s *Store) addCopy(ctx context.Context, hash string, rec record, to uint8) error {
+	st, err := s.stage(ctx, hash, rec, to)
+	if err != nil {
+		return err
+	}
+	defer st.remove()
+	s.collecting.RLock() // the new blob is no orphan until it is cataloged
+	defer s.collecting.RUnlock()
+	if err := s.importStaged(hash, st, to, rec.mtime); err != nil {
+		return err
+	}
+	c := blobCopy{loc: to, gzip: st.gz, stored: st.stored}
+	unlock := s.lock(hash)
+	added, ours := false, false // ours: the blob is the object's anyway
+	err = s.batch(func(tx *bolt.Tx) error {
+		added, ours = false, false
+		cur, found, err := getRecord(tx, hash)
+		if err != nil || !found {
+			return err // gone meanwhile
+		}
+		if cur.loc == to {
+			ours = cur.gzip == c.gzip // moved there meanwhile
+			return nil
+		}
+		cs, err := getCopies(tx, hash)
+		if err != nil {
+			return err
+		}
+		if have, ok := copyAt(cs, to); ok {
+			ours = have.gzip == c.gzip
+			return nil
+		}
+		added = true
+		return putCopies(tx, hash, append(cs, c))
+	})
+	if err == nil && added {
+		s.counts.applyCopies(nil, []blobCopy{c})
+	}
+	unlock()
+	if !added && !ours {
+		s.dropBlob(to, c.blob(hash))
+	}
+	return err
+}
+
+// removeCopy removes the mirror copy c of hash.
+func (s *Store) removeCopy(hash string, c blobCopy) error {
+	unlock := s.lock(hash)
+	var cur record
+	removed := false
+	err := s.batch(func(tx *bolt.Tx) error {
+		removed = false
+		var err error
+		if cur, _, err = getRecord(tx, hash); err != nil {
+			return err
+		}
+		cs, err := getCopies(tx, hash)
+		if err != nil {
+			return err
+		}
+		if _, ok := copyAt(cs, c.loc); !ok {
+			return nil
+		}
+		removed = true
+		return putCopies(tx, hash, withoutCopy(cs, c.loc))
+	})
+	if err == nil && removed {
+		s.counts.applyCopies([]blobCopy{c}, nil)
+	}
+	unlock()
+	if err == nil && removed && (cur.loc != c.loc || cur.gzip != c.gzip) {
+		s.dropBlob(c.loc, c.blob(hash))
+	}
+	return err
+}
+
+// maxMoveSteps bounds the steps one object takes in a pass (each changes
+// it; more mean it is being changed meanwhile).
+const maxMoveSteps = 64
 
 // errMoveRaced: the object changed while it was being copied.
 var errMoveRaced = errors.New("object changed meanwhile")

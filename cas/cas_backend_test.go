@@ -99,7 +99,7 @@ func TestStoreMovesToRemoteCAS(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	s.Compress = true
-	if err := s.SetBackends([]BackendSpec{{Name: "remote", Type: "cas", Backend: b}}, "",
+	if err := s.SetBackends([]BackendSpec{{Name: "remote", Type: "cas", Backend: b}}, "", nil,
 		[]Rule{{Labels: map[string]string{"tier": "remote"}, Backend: "remote"}}); err != nil {
 		t.Fatal(err)
 	}

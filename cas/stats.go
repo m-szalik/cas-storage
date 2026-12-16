@@ -23,7 +23,9 @@ type counts struct {
 	inline, inlineStored         int64
 	files, filesStored           int64
 	gzip                         int64
-	byLoc                        map[uint8]Usage // files by backend
+	byLoc                        map[uint8]Usage // files by backend, copies included
+	copies, copiesStored         int64           // mirror copies
+	fallback                     int64           // objects waiting on a fallback backend
 	orphanRun                    time.Time
 	orphansRemoved, orphansFreed int64
 }
@@ -60,14 +62,46 @@ func (c *counts) add(r *record, sign int64) {
 	if r.gzip {
 		c.gzip += sign
 	}
+	if r.fallback {
+		c.fallback += sign
+	}
+}
+
+// addCopy counts a mirror copy (sign 1) or its removal (-1).
+func (c *counts) addCopy(cp blobCopy, sign int64) {
+	c.copies += sign
+	c.copiesStored += sign * cp.stored
+	if c.byLoc == nil {
+		c.byLoc = map[uint8]Usage{}
+	}
+	u := c.byLoc[cp.loc]
+	u.Count += sign
+	u.StoredBytes += sign * cp.stored
+	c.byLoc[cp.loc] = u
+}
+
+// applyCopies moves the counts from the copies old to new.
+func (c *counts) applyCopies(old, new []blobCopy) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, cp := range old {
+		c.addCopy(cp, -1)
+	}
+	for _, cp := range new {
+		c.addCopy(cp, 1)
+	}
 }
 
 // countObjects builds the counts from the catalog.
 func (s *Store) countObjects() error {
-	return s.walkRecords(context.Background(), func(_ string, r record) error {
+	err := s.walkRecords(context.Background(), func(_ string, r record) error {
 		s.counts.add(&r, 1)
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	return s.countCopies()
 }
 
 // NamespaceStatus is what /status tells about the key's namespace.
@@ -81,6 +115,8 @@ type NamespaceStatus struct {
 		Files       Usage `json:"files"`        // kept as blobs of the provider
 		Gzip        int64 `json:"gzip"`
 		Labelled    int64 `json:"labelled"`
+		Mirrors     Usage `json:"mirrors"`  // mirror copies, besides the objects
+		Fallback    int64 `json:"fallback"` // on a fallback backend, waiting for theirs
 	} `json:"objects"`
 	DatabaseBytes int64 `json:"database_bytes"`
 	ChangeLog     struct {
@@ -105,9 +141,13 @@ type BackendStatus struct {
 	Type    string  `json:"type"`
 	Default bool    `json:"default,omitempty"` // new objects go there
 	Drain   bool    `json:"drain,omitempty"`   // being emptied
-	Objects Usage   `json:"objects"`
-	Volume  *Volume `json:"volume,omitempty"` // where the backend can tell
+	Objects Usage   `json:"objects"`           // files there, mirror copies included
+	Volume  *Volume `json:"volume,omitempty"`  // where the backend can tell
 	MinFree int64   `json:"min_free,omitempty"`
+	// Fallback is where new objects go while this backend cannot take them.
+	Fallback string `json:"fallback,omitempty"`
+	// Unavailable: a write failed lately, so new objects go to the fallback.
+	Unavailable bool `json:"unavailable,omitempty"`
 }
 
 // Usage is a number of objects and the bytes they take as stored.
@@ -155,6 +195,8 @@ func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatu
 	st.Objects.Inline = Usage{c.inline, c.inlineStored}
 	st.Objects.Files = Usage{c.files, c.filesStored}
 	st.Objects.StoredBytes = c.inlineStored + c.filesStored
+	st.Objects.Mirrors = Usage{c.copies, c.copiesStored}
+	st.Objects.Fallback = c.fallback
 	if !c.orphanRun.IsZero() {
 		t := c.orphanRun
 		st.Orphans.LastRun = &t
@@ -162,7 +204,7 @@ func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatu
 	st.Orphans.Removed, st.Orphans.FreedBytes = c.orphansRemoved, c.orphansFreed
 	for _, b := range s.sortedBackends() {
 		st.Backends = append(st.Backends, BackendStatus{Name: b.Name, Type: b.Type, Default: b.loc == s.defaultLoc,
-			Drain: b.Drain, Objects: c.byLoc[b.loc]})
+			Drain: b.Drain, Objects: c.byLoc[b.loc], Fallback: b.Fallback, Unavailable: b.Fallback != "" && !b.available()})
 	}
 	s.counts.mu.Unlock()
 	for i, b := range s.sortedBackends() {

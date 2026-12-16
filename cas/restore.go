@@ -15,7 +15,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/m-szalik/goutils"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -283,42 +282,23 @@ func (rs *restorer) object(hash string, r io.Reader) error {
 	return rs.importBlob(e, name)
 }
 
-// importBlob writes the staged file tmp as e's blob on the default backend,
-// compressed like Put does, without syncing it on a local file system.
+// importBlob writes the staged file tmp as e's blob on the default backend
+// (or its fallback, see Store.importNew), compressed like Put does, without
+// syncing it on a local file system.
 func (rs *restorer) importBlob(e *restoreEntry, tmp string) error {
 	s := rs.s
-	dst := s.backends[s.defaultLoc]
-	src, b := tmp, Blob{Hash: e.hash}
-	if s.Compress && !dst.plainOnly() {
-		f, err := os.Open(tmp)
-		if err != nil {
-			return err
-		}
-		gz, err := s.compressFile(f, e.size, false)
-		goutils.CloseQuietly(f)
-		if err != nil {
-			return fmt.Errorf("cas: compress: %w", err)
-		}
-		if gz != "" {
-			defer func() { _ = os.Remove(gz) }() // no-op after the import
-			src, b.Gzip = gz, true
-		}
+	nb, err := s.prepareBlob(tmp, e.hash, e.size, false)
+	if err != nil {
+		return err
 	}
-	rec := record{loc: dst.loc, gzip: b.Gzip, size: e.size, stored: e.size}
-	if b.Gzip {
-		fi, err := os.Stat(src)
-		if err != nil {
-			return err
-		}
-		rec.stored = fi.Size()
-	}
+	defer nb.done()
 	defer s.lock(e.hash)()
-	now := time.Now()
-	if err := dst.importBlob(src, b, now, false); err != nil {
+	rec, dst, err := s.importNew(nb, tmp, e.size, time.Now(), false)
+	if err != nil {
 		return err
 	}
 	if fsb, ok := dst.Backend.(*FSBackend); ok {
-		rs.unsynced[dst] = append(rs.unsynced[dst], fsb.path(b))
+		rs.unsynced[dst] = append(rs.unsynced[dst], fsb.path(Blob{Hash: e.hash, Gzip: rec.gzip}))
 	}
 	e.back, e.rec = dst, rec
 	return nil
@@ -479,6 +459,11 @@ func (rs *restorer) commitBatch(batch []*restoreEntry) error {
 	rs.k.update(func(st *TaskStatus) { st.Affected += int64(len(added)) })
 	for _, h := range relabelled {
 		s.notifyLabels(h) // its place may change
+	}
+	for i, e := range added {
+		if addedRecs[i].fallback || s.anyMirror {
+			s.notifyMove(e.hash) // to its backend, its mirror copies
+		}
 	}
 	return nil
 }

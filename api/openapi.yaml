@@ -762,6 +762,14 @@ components:
           type: object
           additionalProperties:
             type: string
+        mirrors:
+          type: array
+          items:
+            type: string
+          description: Backends keeping a mirror copy of it.
+        fallback:
+          type: boolean
+          description: On the fallback of its backend, which could not take it; the mover moves it there.
     FindResult:
       type: object
       required: [hashes]
@@ -824,6 +832,13 @@ components:
                 labelled:
                   type: integer
                   format: int64
+                mirrors:
+                  $ref: "#/components/schemas/Usage"
+                  description: Mirror copies, besides the objects.
+                fallback:
+                  type: integer
+                  format: int64
+                  description: Objects on a fallback backend, waiting for theirs.
             database_bytes:
               type: integer
               format: int64
@@ -897,6 +912,13 @@ components:
                     type: boolean
                   objects:
                     $ref: "#/components/schemas/Usage"
+                    description: Files there, mirror copies included.
+                  fallback:
+                    type: string
+                    description: Where new objects go while this backend cannot take them.
+                  unavailable:
+                    type: boolean
+                    description: A write failed lately, so new objects go to the fallback (for 30 seconds).
                   volume:
                     type: object
                     required: [total_bytes, free_bytes]

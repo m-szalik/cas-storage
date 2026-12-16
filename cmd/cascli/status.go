@@ -24,6 +24,12 @@ func printStatus(w io.Writer, url string, st cas.Status) error {
 	line("  files", "%d (%s)", o.Files.Count, humanBytes(o.Files.StoredBytes))
 	line("  gzip", "%d", o.Gzip)
 	line("  labelled", "%d", o.Labelled)
+	if o.Mirrors.Count > 0 {
+		line("  mirror copies", "%d (%s)", o.Mirrors.Count, humanBytes(o.Mirrors.StoredBytes))
+	}
+	if o.Fallback > 0 {
+		line("  on fallback", "%d", o.Fallback)
+	}
 	line("database", "%s", humanBytes(ns.DatabaseBytes))
 	if ns.ChangeLog.Oldest != nil {
 		line("change log", "%d entries since %s", ns.ChangeLog.Entries, ns.ChangeLog.Oldest.UTC().Format(time.RFC3339))
@@ -56,6 +62,12 @@ func printStatus(w io.Writer, url string, st cas.Status) error {
 		}
 		if b.Drain {
 			s += ", draining"
+		}
+		if b.Fallback != "" {
+			s += ", fallback " + b.Fallback
+		}
+		if b.Unavailable {
+			s += ", unavailable"
 		}
 		line(name, "%s", s)
 	}

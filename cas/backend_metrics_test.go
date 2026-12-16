@@ -74,7 +74,7 @@ func TestRemoteBackendMetrics(t *testing.T) {
 	f, b := newFakeS3(t)
 	s, _ := Open(t.TempDir())
 	defer func() { _ = s.Close() }()
-	if err := s.SetBackends([]BackendSpec{{Name: "cold", Type: "s3", Backend: b}}, "cold", nil); err != nil {
+	if err := s.SetBackends([]BackendSpec{{Name: "cold", Type: "s3", Backend: b}}, "cold", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	content := strings.Repeat("s3 object ", 100)

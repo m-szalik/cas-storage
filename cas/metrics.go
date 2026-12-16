@@ -212,6 +212,9 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 	}
 	gauge("cas_object_bytes", "gauge", "Uncompressed bytes of all objects.", func(s NamespaceStatus) float64 { return float64(s.Objects.Bytes) })
 	gauge("cas_gzip_objects", "gauge", "Objects stored gzipped.", func(s NamespaceStatus) float64 { return float64(s.Objects.Gzip) })
+	gauge("cas_mirror_copies", "gauge", "Mirror copies of objects, besides the objects.", func(s NamespaceStatus) float64 { return float64(s.Objects.Mirrors.Count) })
+	gauge("cas_mirror_stored_bytes", "gauge", "Bytes the mirror copies take as stored.", func(s NamespaceStatus) float64 { return float64(s.Objects.Mirrors.StoredBytes) })
+	gauge("cas_fallback_objects", "gauge", "Objects on a fallback backend, waiting for theirs.", func(s NamespaceStatus) float64 { return float64(s.Objects.Fallback) })
 	gauge("cas_database_bytes", "gauge", "Size of the catalog database.", func(s NamespaceStatus) float64 { return float64(s.DatabaseBytes) })
 	gauge("cas_changelog_sequence", "counter", "Changes logged since the database was created.", func(s NamespaceStatus) float64 {
 		_, seq, _ := strings.Cut(s.ChangeLog.Token, "-")
@@ -227,7 +230,7 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 			p.sample("cas_volume_bytes", float64(v.FreeBytes), "namespace", s.name, "kind", "free")
 		}
 	}
-	p.family("cas_backend_objects", "gauge", "Object files on a backend.")
+	p.family("cas_backend_objects", "gauge", "Object files on a backend, mirror copies included.")
 	for _, s := range stats {
 		for _, b := range s.st.Backends {
 			p.sample("cas_backend_objects", float64(b.Objects.Count), "namespace", s.name, "backend", b.Name)

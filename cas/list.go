@@ -36,6 +36,8 @@ type ObjectEntry struct {
 	Gzip       bool              `json:"gzip"`
 	LastPut    time.Time         `json:"last_put"`
 	Labels     map[string]string `json:"labels"`
+	Mirrors    []string          `json:"mirrors,omitempty"`  // the backends keeping mirror copies
+	Fallback   bool              `json:"fallback,omitempty"` // on a fallback backend, waiting for its own
 }
 
 // ListPage is a page of objects in hash order.
@@ -81,6 +83,14 @@ func (s *Store) List(o ListOptions) (ListPage, error) {
 			if r.loc != locInline {
 				e.Storage, e.Backend = "file", s.locName(r.loc)
 			}
+			cs, err := getCopies(tx, hash)
+			if err != nil {
+				return false, err
+			}
+			for _, c := range cs {
+				e.Mirrors = append(e.Mirrors, s.locName(c.loc))
+			}
+			e.Fallback = r.fallback
 			page.Objects = append(page.Objects, e)
 			return len(page.Objects) == o.Limit, nil
 		}

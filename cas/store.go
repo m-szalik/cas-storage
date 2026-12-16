@@ -22,6 +22,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/m-szalik/goutils"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -40,6 +41,8 @@ type Store struct {
 	backends   map[uint8]*storeBackend
 	defaultLoc uint8 // where new objects go
 	rules      []rule
+	mirrors    []uint8 // the namespace's mirror backends
+	anyMirror  bool    // the namespace or a rule has mirror backends
 	// moveQ has the objects whose labels changed, for the mover; past its
 	// size moveRescan asks for a full scan.
 	moveQ      chan string
@@ -173,22 +176,16 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 	}
 
 	hash = hex.EncodeToString(h.Sum(nil))
-	inline := s.InlineMaxSize > 0 && size <= s.InlineMaxSize
-	src, b := tmpName, Blob{Hash: hash}
-	dst := s.backends[s.defaultLoc]
-	if s.Compress && !inline && !dst.plainOnly() && !s.exists(hash) {
-		gz, err := s.compressFile(tmp, size, true)
-		if err != nil {
-			_ = tmp.Close()
-			return "", 0, false, fmt.Errorf("cas: compress: %w", err)
-		}
-		if gz != "" {
-			defer func() { _ = os.Remove(gz) }() // no-op after a successful import
-			src, b.Gzip = gz, true
-		}
-	}
 	if err := tmp.Close(); err != nil {
 		return "", 0, false, fmt.Errorf("cas: close temp: %w", err)
+	}
+	inline := s.InlineMaxSize > 0 && size <= s.InlineMaxSize
+	var nb *newBlob
+	if !inline {
+		if nb, err = s.prepareBlob(tmpName, hash, size, true); err != nil {
+			return "", 0, false, err
+		}
+		defer nb.done()
 	}
 
 	defer s.lock(hash)()
@@ -212,21 +209,18 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 			return "", 0, false, fmt.Errorf("cas: catalog: %w", err)
 		}
 		s.counts.apply(nil, &rec)
-		return hash, size, false, nil
-	}
-	rec := record{loc: dst.loc, gzip: b.Gzip, size: size, stored: size, mtime: now}
-	if b.Gzip {
-		fi, err := os.Stat(src)
-		if err != nil {
-			return "", 0, false, err
+		if s.anyMirror {
+			s.notifyMove(hash) // its mirror copies
 		}
-		rec.stored = fi.Size()
+		return hash, size, false, nil
 	}
 	// Blob first, record second: a crash in between leaves an orphan blob,
 	// never a record without its blob.
-	if err := dst.Import(src, b, now); err != nil {
+	rec, _, err := s.importNew(nb, tmpName, size, now, true)
+	if err != nil {
 		return "", 0, false, err
 	}
+	rec.mtime = now
 	err = s.batch(func(tx *bolt.Tx) error {
 		if err := putRecord(tx, hash, rec); err != nil {
 			return err
@@ -238,7 +232,97 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 		return "", 0, false, fmt.Errorf("cas: catalog: %w", err)
 	}
 	s.counts.apply(nil, &rec)
+	if rec.fallback || s.anyMirror {
+		s.notifyMove(hash) // to its backend, its mirror copies
+	}
 	return hash, size, false, nil
+}
+
+// newBlob is the blob of a new object, staged for a backend.
+type newBlob struct {
+	dst        *storeBackend
+	fallback   *storeBackend // where it goes when dst fails; nil: nowhere
+	onFallback bool          // dst is the fallback: the target is unavailable
+	src        string        // the file to import: the staged one or its gzip
+	blob       Blob
+	gz         string // the gzip file, removed by done
+}
+
+// prepareBlob picks the backend of a new object's blob, staged plain at tmp:
+// the default backend, or its fallback while the default one is unavailable;
+// and compresses it when that backend takes gzip and it pays off (synced
+// with sync).
+func (s *Store) prepareBlob(tmp, hash string, size int64, sync bool) (*newBlob, error) {
+	nb := &newBlob{dst: s.backends[s.defaultLoc], src: tmp, blob: Blob{Hash: hash}}
+	if nb.dst.fallback != locInline {
+		nb.fallback = s.backends[nb.dst.fallback]
+		if !nb.dst.available() {
+			nb.dst, nb.fallback, nb.onFallback = nb.fallback, nil, true
+		}
+	}
+	if s.Compress && !nb.dst.plainOnly() && !s.exists(hash) {
+		f, err := os.Open(tmp)
+		if err != nil {
+			return nil, err
+		}
+		gz, err := s.compressFile(f, size, sync)
+		goutils.CloseQuietly(f)
+		if err != nil {
+			return nil, fmt.Errorf("cas: compress: %w", err)
+		}
+		if gz != "" {
+			nb.gz, nb.src, nb.blob.Gzip = gz, gz, true
+		}
+	}
+	return nb, nil
+}
+
+// done removes the gzip file; a no-op after its import.
+func (nb *newBlob) done() {
+	if nb.gz != "" {
+		_ = os.Remove(nb.gz)
+	}
+}
+
+// importNew imports nb, a new object of size bytes staged plain at tmp, on
+// its backend, or on the fallback when that fails for now (with min_free
+// kept on both). It answers the object's record, but for its last-put time,
+// and the backend; unsynced without sync (see FSBackend.importFile).
+func (s *Store) importNew(nb *newBlob, tmp string, size int64, mtime time.Time, sync bool) (record, *storeBackend, error) {
+	guarded := nb.fallback != nil || nb.onFallback
+	rec, err := importNewTo(nb.dst, nb.src, nb.blob, size, mtime, sync, guarded)
+	if err != nil && nb.fallback != nil && !errors.Is(err, ErrPermanent) {
+		src, b := nb.src, nb.blob
+		if b.Gzip && nb.fallback.plainOnly() {
+			src, b = tmp, Blob{Hash: b.Hash}
+		}
+		nb.dst, nb.fallback, nb.onFallback = nb.fallback, nil, true
+		rec, err = importNewTo(nb.dst, src, b, size, mtime, sync, true)
+	}
+	if err != nil {
+		return record{}, nil, err
+	}
+	rec.fallback = nb.onFallback
+	return rec, nb.dst, nil
+}
+
+// importNewTo imports src as blob b of a new object of size bytes on dst,
+// keeping its min_free with checkSpace.
+func importNewTo(dst *storeBackend, src string, b Blob, size int64, mtime time.Time, sync, checkSpace bool) (record, error) {
+	rec := record{loc: dst.loc, gzip: b.Gzip, size: size, stored: size}
+	if b.Gzip {
+		fi, err := os.Stat(src)
+		if err != nil {
+			return record{}, err
+		}
+		rec.stored = fi.Size()
+	}
+	if checkSpace {
+		if err := dst.checkSpace(rec.stored); err != nil {
+			return record{}, err
+		}
+	}
+	return rec, dst.importBlob(src, b, mtime, sync)
 }
 
 // exists reports whether the object is cataloged.
@@ -278,11 +362,15 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 		var rec record
 		var found bool
 		var data []byte
+		var cs []blobCopy
 		err := s.db.View(func(tx *bolt.Tx) (err error) {
-			rec, found, err = getRecord(tx, hash)
-			if found && rec.loc == locInline {
+			if rec, found, err = getRecord(tx, hash); err != nil || !found {
+				return err
+			}
+			if rec.loc == locInline {
 				data = bytes.Clone(tx.Bucket(blobsBucket).Get(hashKey(hash)))
 			}
+			cs, err = getCopies(tx, hash)
 			return err
 		})
 		if err != nil {
@@ -300,30 +388,42 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 			}
 			return bytesBlob{bytes.NewReader(data)}, info, nil
 		}
-		back, err := s.backend(rec.loc)
-		if err != nil {
-			return nil, ObjectInfo{}, err
+		r, err := s.openBlob(hash, rec.loc, rec.gzip)
+		if err == nil {
+			return r, info, nil
 		}
-		r, bi, err := back.Open(Blob{Hash: hash, Gzip: rec.gzip})
+		// The primary copy failed: a mirror copy, when there is one.
+		for _, c := range cs {
+			if r, cerr := s.openBlob(hash, c.loc, c.gzip); cerr == nil {
+				return r, info, nil
+			}
+		}
 		if errors.Is(err, ErrNotFound) {
 			if attempt < 2 {
 				continue
 			}
 			return nil, ObjectInfo{}, fmt.Errorf("%w: %s", errBlobMissing, hash)
 		}
-		if err != nil {
-			return nil, ObjectInfo{}, err
-		}
-		if !rec.gzip {
-			return r, info, nil
-		}
-		zr, err := newGzipReader(r, bi.Size)
-		if err != nil {
-			_ = r.Close()
-			return nil, ObjectInfo{}, err
-		}
-		return zr, info, nil
+		return nil, ObjectInfo{}, err
 	}
+}
+
+// openBlob opens hash's blob on loc, decompressing a gzip one.
+func (s *Store) openBlob(hash string, loc uint8, gz bool) (io.ReadSeekCloser, error) {
+	back, err := s.backend(loc)
+	if err != nil {
+		return nil, err
+	}
+	r, bi, err := back.Open(Blob{Hash: hash, Gzip: gz})
+	if err != nil || !gz {
+		return r, err
+	}
+	zr, err := newGzipReader(r, bi.Size)
+	if err != nil {
+		_ = r.Close()
+		return nil, err
+	}
+	return zr, nil
 }
 
 // Delete removes the object unless it was put at or after unusedBefore (a
@@ -346,7 +446,15 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 	}
 	// Record and labels first, blob second: a crash in between leaves an
 	// orphan blob, never a record without its blob.
+	var cs []blobCopy
 	err = s.batch(func(tx *bolt.Tx) error {
+		var err error
+		if cs, err = getCopies(tx, hash); err != nil {
+			return err
+		}
+		if err := putCopies(tx, hash, nil); err != nil {
+			return err
+		}
 		if err := putLabels(tx, hash, nil); err != nil {
 			return err
 		}
@@ -362,15 +470,10 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 		return 0, false, err
 	}
 	s.counts.apply(&rec, nil)
-	if rec.loc == locInline {
-		return rec.size, true, nil
-	}
-	back, err := s.backend(rec.loc)
-	if err == nil {
-		err = back.Remove(Blob{Hash: hash, Gzip: rec.gzip})
-	}
-	if err != nil && !errors.Is(err, ErrNotFound) {
-		s.dirty.Store(true) // the next start collects it
+	s.counts.applyCopies(cs, nil)
+	s.dropBlob(rec.loc, Blob{Hash: hash, Gzip: rec.gzip})
+	for _, c := range cs {
+		s.dropBlob(c.loc, c.blob(hash))
 	}
 	return rec.size, true, nil
 }

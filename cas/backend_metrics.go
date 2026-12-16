@@ -165,6 +165,7 @@ func (b *storeBackend) importBlob(path string, blob Blob, mtime time.Time, sync 
 	if err == nil {
 		b.m.add(&b.m.written, size)
 	}
+	b.noteWrite(err)
 	return err
 }
 

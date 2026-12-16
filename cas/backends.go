@@ -4,7 +4,10 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
+	"sync/atomic"
+	"time"
 
 	bolt "go.etcd.io/bbolt"
 )
@@ -36,13 +39,18 @@ type BackendSpec struct {
 	// MinFree is the space to keep free, for a backend that can tell its
 	// free space (VolumeBackend).
 	MinFree int64
+	// Fallback names the backend new objects go to while this one cannot
+	// take them ("" none).
+	Fallback string
 }
 
 // Rule places the objects carrying every label of Labels (an empty value
-// matches any value) on the backend Backend.
+// matches any value) on the backend Backend, with extra copies on the
+// backends of Mirror (nil: the namespace's mirror, empty: none).
 type Rule struct {
 	Labels  map[string]string
 	Backend string
+	Mirror  []string
 }
 
 // VolumeBackend is a Backend that can tell the size and free space of its
@@ -60,8 +68,30 @@ type PlainBackend interface {
 // storeBackend is a backend of a store.
 type storeBackend struct {
 	BackendSpec
-	loc uint8
-	m   *backendMetrics
+	loc      uint8
+	m        *backendMetrics
+	fallback uint8 // the loc of Fallback, 0 (locInline) for none
+	// downUntil (Unix nanoseconds): a write failed, so new objects go to the
+	// fallback until then (a circuit breaker; 0: available).
+	downUntil atomic.Int64
+}
+
+// unavailableFor is how long new objects skip a backend after it failed to
+// take one.
+const unavailableFor = 30 * time.Second
+
+// available reports whether new objects may try the backend.
+func (b *storeBackend) available() bool { return time.Now().UnixNano() >= b.downUntil.Load() }
+
+// noteWrite records how a write to the backend ended: a temporary failure
+// makes it unavailable for a while, a success available again.
+func (b *storeBackend) noteWrite(err error) {
+	switch {
+	case err == nil:
+		b.downUntil.Store(0)
+	case !errors.Is(err, ErrPermanent):
+		b.downUntil.Store(time.Now().Add(unavailableFor).UnixNano())
+	}
 }
 
 // newStoreBackend answers the backend of spec at loc, with its metrics.
@@ -79,17 +109,19 @@ func (b *storeBackend) plainOnly() bool {
 	return ok && p.PlainOnly()
 }
 
-// rule is a Rule with its backend resolved.
+// rule is a Rule with its backends resolved.
 type rule struct {
-	labels map[string]string
-	loc    uint8
+	labels    map[string]string
+	loc       uint8
+	mirrors   []uint8
+	ownMirror bool // mirrors replace the namespace's
 }
 
 // SetBackends gives the store its backends besides "local", the one new
 // objects go to (defaultName, "" for local) and the placement rules. Call it
 // once, after New and before the store is used. It fails when an object is
 // on a backend no longer configured.
-func (s *Store) SetBackends(specs []BackendSpec, defaultName string, rules []Rule) error {
+func (s *Store) SetBackends(specs []BackendSpec, defaultName string, mirror []string, rules []Rule) error {
 	ids := map[string]uint8{}
 	err := s.update(func(tx *bolt.Tx) error {
 		meta := tx.Bucket(metaBucket)
@@ -160,6 +192,34 @@ func (s *Store) SetBackends(specs []BackendSpec, defaultName string, rules []Rul
 		return fmt.Errorf("cas: default backend %q is drained", defaultName)
 	}
 	s.defaultLoc = def.loc
+	for _, b := range byName {
+		if b.Fallback == "" {
+			continue
+		}
+		fb, ok := byName[b.Fallback]
+		if !ok || fb == b {
+			return fmt.Errorf("cas: backend %s: fallback %q is not configured", b.Name, b.Fallback)
+		}
+		b.fallback = fb.loc
+	}
+	mirrors := func(names []string) ([]uint8, error) {
+		var locs []uint8
+		for _, n := range names {
+			b, ok := byName[n]
+			if !ok {
+				return nil, fmt.Errorf("mirror backend %q is not configured", n)
+			}
+			if !slices.Contains(locs, b.loc) {
+				locs = append(locs, b.loc)
+			}
+		}
+		return locs, nil
+	}
+	var err2 error
+	if s.mirrors, err2 = mirrors(mirror); err2 != nil {
+		return fmt.Errorf("cas: %w", err2)
+	}
+	s.anyMirror = len(s.mirrors) > 0
 	s.rules = nil
 	for i, r := range rules {
 		b, ok := byName[r.Backend]
@@ -174,7 +234,12 @@ func (s *Store) SetBackends(specs []BackendSpec, defaultName string, rules []Rul
 				return fmt.Errorf("cas: rule #%d: invalid label %q", i+1, k)
 			}
 		}
-		s.rules = append(s.rules, rule{labels: r.Labels, loc: b.loc})
+		ru := rule{labels: r.Labels, loc: b.loc, ownMirror: r.Mirror != nil}
+		if ru.mirrors, err2 = mirrors(r.Mirror); err2 != nil {
+			return fmt.Errorf("cas: rule #%d: %w", i+1, err2)
+		}
+		s.anyMirror = s.anyMirror || len(ru.mirrors) > 0
+		s.rules = append(s.rules, ru)
 	}
 	return nil
 }
@@ -190,17 +255,30 @@ func (s *Store) backend(loc uint8) (*storeBackend, error) {
 
 // placement answers where an object belongs: the backend of the first rule
 // its labels match (a drained one does not count), else inline when it is
-// small enough, else the default backend.
-func (s *Store) placement(size int64, labels map[string]string) uint8 {
+// small enough, else the default backend; and the backends keeping its
+// mirror copies: the rule's, else the namespace's (drained ones and the
+// primary left out).
+func (s *Store) placement(size int64, labels map[string]string) (primary uint8, mirrors []uint8) {
+	primary, mirrors = s.defaultLoc, s.mirrors
+	if s.InlineMaxSize > 0 && size <= s.InlineMaxSize {
+		primary = locInline
+	}
 	for _, r := range s.rules {
 		if !s.backends[r.loc].Drain && matchLabels(labels, r.labels) {
-			return r.loc
+			primary = r.loc
+			if r.ownMirror {
+				mirrors = r.mirrors
+			}
+			break
 		}
 	}
-	if s.InlineMaxSize > 0 && size <= s.InlineMaxSize {
-		return locInline
+	var out []uint8
+	for _, m := range mirrors {
+		if m != primary && !s.backends[m].Drain {
+			out = append(out, m)
+		}
 	}
-	return s.defaultLoc
+	return primary, out
 }
 
 // matchLabels reports whether labels carry every selector (an empty value

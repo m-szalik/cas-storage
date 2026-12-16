@@ -110,11 +110,12 @@ func (s *Store) MoveInline(ctx context.Context, log *slog.Logger) error {
 // moveInline moves one blob-stored object inline when it belongs there,
 // keeping its stored form and last-put time, and reports whether it did.
 func (s *Store) moveInline(ctx context.Context, hash string) (bool, error) {
-	rec, to, err := s.misplaced(hash)
-	if err != nil || to != locInline || rec.loc == locInline {
+	p, err := s.misplaced(hash)
+	rec := p.rec
+	if err != nil || !p.found || p.to != locInline || rec.loc == locInline {
 		return false, err
 	}
-	if err := s.moveObject(ctx, hash, rec, locInline); err != nil {
+	if err := s.moveObject(ctx, hash, rec, locInline, false); err != nil {
 		return false, err
 	}
 	cur, _, err := s.record(hash)

@@ -21,6 +21,26 @@ Helm chart are documented here. The format follows
   `cas_backend_network_received_bytes_total`). Commits of the catalog
   database: `cas_db_commits_total`, `cas_db_commit_duration_seconds`.
 - `cascli metrics` shows a table of the backends and one of the database.
+- Mirror: `mirror` of a namespace or a rule names backends keeping extra
+  copies of objects (inline ones included, as files); the mover adds and
+  removes them, and reads use a mirror copy when the object's own copy
+  fails. Stored in the new `copies` bucket of `store.db`.
+- Fallback: `fallback` of a backend names where new objects go while it
+  cannot take them (errors, `min_free`; 30 s circuit breaker); the mover
+  moves them to their backend when it is back.
+- `/status` and `cascli status`: mirror copies, objects on a fallback, a
+  backend's fallback and whether it is unavailable; list entries carry
+  `mirrors` and `fallback`. Metrics `cas_mirror_copies`,
+  `cas_mirror_stored_bytes`, `cas_fallback_objects`.
+
+### Changed
+
+- The `move-objects` task also runs for new objects when mirrors or a
+  fallback need it; its detail reads `new and relabelled objects` instead of
+  `label changes`. `cas_backend_objects` counts mirror copies too.
+- A database written with mirror copies or fallback objects should not be
+  opened by an older version: it ignores the copies (they become orphans it
+  removes) and the fallback mark.
 
 ### Fixed
 

@@ -165,7 +165,7 @@ func TestStoreOnS3(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	s.Compress = true
-	if err := s.SetBackends([]BackendSpec{{Name: "s3", Type: "s3", Backend: b}}, "s3", nil); err != nil {
+	if err := s.SetBackends([]BackendSpec{{Name: "s3", Type: "s3", Backend: b}}, "s3", nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	h, _, _, err := s.Put(bytes.NewReader(xmlDoc))

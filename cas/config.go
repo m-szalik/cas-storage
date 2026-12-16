@@ -66,6 +66,9 @@ type BackendConfig struct {
 	MinFree *ByteSize `yaml:"min_free"`
 	// Drain: no object goes there any more; the mover moves them away.
 	Drain bool `yaml:"drain"`
+	// Fallback is the backend new objects go to while this one cannot take
+	// them; the mover moves them here once it can.
+	Fallback string `yaml:"fallback"`
 
 	// S3 (AWS, MinIO, Ceph...): namespace ns keeps its blobs under
 	// <prefix><ns>/ in Bucket. The keys come from environment variables.
@@ -114,6 +117,9 @@ type MoverConfig struct {
 type RuleConfig struct {
 	Labels  map[string]string `yaml:"labels"`
 	Backend string            `yaml:"backend"`
+	// Mirror are backends keeping extra copies of the objects the rule
+	// places; unset means the namespace's mirror, [] none.
+	Mirror []string `yaml:"mirror"`
 }
 
 // Mover defaults.
@@ -136,6 +142,9 @@ type NamespaceConfig struct {
 	// Objects no rule places stay inline when small enough, else go to the
 	// default backend.
 	Rules []RuleConfig `yaml:"rules"`
+	// Mirror are backends keeping extra copies of every object (a rule's
+	// mirror replaces it for the objects the rule places).
+	Mirror []string `yaml:"mirror"`
 }
 
 // KeyConfig is one API key, bound to exactly one namespace.
@@ -293,6 +302,20 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 			return nil, fmt.Errorf("backend %s: unknown type %q", name, bc.Type)
 		}
 	}
+	for name, bc := range c.Backends {
+		if bc.Fallback == "" {
+			continue
+		}
+		fb, ok := c.Backends[bc.Fallback]
+		switch {
+		case bc.Fallback == name:
+			return nil, fmt.Errorf("backend %s: fallback to itself", name)
+		case bc.Fallback != LocalBackend && !ok:
+			return nil, fmt.Errorf("backend %s: fallback %q is not configured", name, bc.Fallback)
+		case ok && fb.Drain:
+			return nil, fmt.Errorf("backend %s: fallback %q is drained", name, bc.Fallback)
+		}
+	}
 	if c.DefaultBackend != "" && c.DefaultBackend != LocalBackend {
 		if _, ok := c.Backends[c.DefaultBackend]; !ok {
 			return nil, fmt.Errorf("default_backend %q is not configured", c.DefaultBackend)
@@ -370,7 +393,7 @@ func (c Config) setBackends(s *Store, name string, ns NamespaceConfig) error {
 		if bc.Type == "cas" && bc.Namespace != name {
 			continue // a remote namespace serves one namespace only
 		}
-		sp := BackendSpec{Name: bname, Type: bc.Type, Drain: bc.Drain}
+		sp := BackendSpec{Name: bname, Type: bc.Type, Drain: bc.Drain, Fallback: bc.Fallback}
 		switch bc.Type {
 		case "fs":
 			fsb, err := NewFSBackend(filepath.Join(bc.Path, name))
@@ -410,7 +433,7 @@ func (c Config) setBackends(s *Store, name string, ns NamespaceConfig) error {
 	for i, r := range ns.Rules {
 		rules[i] = Rule(r)
 	}
-	return s.SetBackends(specs, def, rules)
+	return s.SetBackends(specs, def, ns.Mirror, rules)
 }
 
 // backendTLS answers the TLS config of a remote backend: the CA file's
