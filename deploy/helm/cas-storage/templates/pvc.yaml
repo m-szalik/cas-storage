@@ -18,3 +18,25 @@ spec:
     requests:
       storage: {{ .Values.persistence.size }}
 {{- end }}
+{{- range .Values.backendVolumes }}
+{{- if not .existingClaim }}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "cas-storage.fullname" $ }}-{{ .name }}
+  labels:
+    {{- include "cas-storage.labels" $ | nindent 4 }}
+  annotations:
+    helm.sh/resource-policy: keep
+spec:
+  accessModes:
+    {{- toYaml (.accessModes | default (list "ReadWriteOnce")) | nindent 4 }}
+  {{- with .storageClass }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ required "backendVolumes[].size is required" .size }}
+{{- end }}
+{{- end }}

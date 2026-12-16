@@ -357,6 +357,23 @@ persistence:
   storageClass: ""
 ```
 
+Backends on other disks: each entry of `backendVolumes` is a PVC (kept on
+uninstall), or an `existingClaim`, mounted at `/mnt/<name>`; name it in the
+config:
+
+```yaml
+backendVolumes:
+  - name: archive
+    size: 500Gi
+    storageClass: hdd
+config:
+  backends:
+    archive: {type: fs, path: /mnt/archive}
+  namespaces:
+    docs:
+      rules: [{labels: {tier: archive}, backend: archive}]
+```
+
 ```sh
 helm upgrade --install cas-storage oci://ghcr.io/m-szalik/charts/cas-storage --version 1.2.3 \
   -n storage --create-namespace -f my-values.yaml

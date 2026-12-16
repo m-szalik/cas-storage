@@ -54,6 +54,22 @@ persistence:
   accessModes: [ReadWriteOnce]
   size: 10Gi
 
+# More volumes, e.g. on other disks, for file system backends: each is a PVC
+# (or an existing claim) mounted at /mnt/<name>. Name it in the config as a
+# backend, e.g. for the entry below:
+#   config:
+#     backends:
+#       archive: {type: fs, path: /mnt/archive}
+#     namespaces:
+#       docs:
+#         rules: [{labels: {tier: archive}, backend: archive}]
+backendVolumes: []
+#  - name: archive
+#    size: 100Gi
+#    storageClass: hdd
+#    accessModes: [ReadWriteOnce]
+#    existingClaim: ""
+
 service:
   type: ClusterIP
   port: 8080

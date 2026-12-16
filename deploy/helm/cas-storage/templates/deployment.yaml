@@ -77,6 +77,10 @@ spec:
             - name: config
               mountPath: /etc/cas-storage
               readOnly: true
+            {{- range .Values.backendVolumes }}
+            - name: backend-{{ .name }}
+              mountPath: /mnt/{{ .name }}
+            {{- end }}
           # The first start after an upgrade builds the catalog before the
           # server listens: allow it up to 15 minutes.
           startupProbe:
@@ -111,6 +115,14 @@ spec:
         - name: config
           secret:
             secretName: {{ include "cas-storage.secretName" . }}
+        {{- range .Values.backendVolumes }}
+        {{- if not (regexMatch "^[a-z0-9]([a-z0-9-]{0,40}[a-z0-9])?$" .name) }}
+        {{- fail (printf "backendVolumes: invalid name %q" .name) }}
+        {{- end }}
+        - name: backend-{{ .name }}
+          persistentVolumeClaim:
+            claimName: {{ .existingClaim | default (printf "%s-%s" (include "cas-storage.fullname" $) .name) }}
+        {{- end }}
       {{- with .Values.nodeSelector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
