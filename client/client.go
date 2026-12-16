@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/m-szalik/goutils"
@@ -62,6 +63,7 @@ func New(baseURL string, opts ...Option) *Client {
 			ResponseHeaderTimeout: 60 * time.Second,
 			TLSHandshakeTimeout:   10 * time.Second,
 			TLSClientConfig:       c.tls,
+			MaxIdleConnsPerHost:   32, // keeps the connections of a concurrent Restore
 		},
 	}
 	return c
@@ -412,6 +414,21 @@ type RestoreResult struct {
 	Deleted  int // objects deleted (absent ones not counted)
 }
 
+// restoreBuffer is the largest object a concurrent Restore reads into memory
+// to put it alongside others; larger ones are put as they are read.
+const restoreBuffer = 4 << 20
+
+// RestoreOption configures Restore.
+type RestoreOption func(*restorer)
+
+// RestoreWorkers makes Restore apply up to n entries at once (default 1: one
+// after another). The server shares its commits among concurrent writes, so
+// several workers restore many small objects much faster. Objects over 4 MiB
+// are still put one at a time, as they are read.
+func RestoreWorkers(n int) RestoreOption {
+	return func(r *restorer) { r.workers = max(n, 1) }
+}
+
 // Restore applies one backup (a tar stream from Backup) to the key's
 // namespace through the ordinary API: it puts the objects, sets each listed
 // object's labels to exactly the backed-up ones and deletes the objects the
@@ -419,79 +436,232 @@ type RestoreResult struct {
 // Apply a full backup first, then its incrementals in order: with prevToken,
 // the token of the backup applied before, an incremental backup that does not
 // continue it is refused before anything is applied.
-func (c *Client) Restore(ctx context.Context, r io.Reader, prevToken string) (RestoreResult, error) {
-	var res RestoreResult
-	tr := tar.NewReader(r)
+func (c *Client) Restore(ctx context.Context, r io.Reader, prevToken string, opts ...RestoreOption) (RestoreResult, error) {
+	rs := &restorer{c: c, workers: 1, putting: map[string]chan struct{}{}}
+	for _, o := range opts {
+		o(rs)
+	}
+	rs.ctx, rs.cancel = context.WithCancel(ctx)
+	defer rs.cancel()
+	if rs.workers > 1 {
+		rs.jobs = make(chan func() error)
+		for range rs.workers {
+			rs.running.Go(func() {
+				for job := range rs.jobs {
+					rs.fail(job())
+					rs.pending.Done()
+				}
+			})
+		}
+	}
+	rs.fail(rs.read(tar.NewReader(r), prevToken))
+	rs.pending.Wait()
+	if rs.jobs != nil {
+		close(rs.jobs)
+		rs.running.Wait()
+	}
+	return rs.res, rs.err
+}
+
+// restorer is one Restore: the tar stream is read in order, and its entries
+// applied in order or, with workers, by several at once.
+type restorer struct {
+	c       *Client
+	workers int
+	ctx     context.Context
+	cancel  context.CancelFunc
+	jobs    chan func() error // nil: entries applied as they are read
+	running sync.WaitGroup    // the workers
+	pending sync.WaitGroup    // jobs handed out, not done
+	mu      sync.Mutex        // guards what follows
+	res     RestoreResult
+	err     error                    // the first error; it stops the restore
+	putting map[string]chan struct{} // objects being put, closed when done
+}
+
+// fail keeps err as the restore's error, unless there is one already, and
+// stops the restore.
+func (rs *restorer) fail(err error) {
+	if err == nil {
+		return
+	}
+	rs.mu.Lock()
+	if rs.err == nil {
+		rs.err = err
+	}
+	rs.mu.Unlock()
+	rs.cancel()
+}
+
+// run applies job now, or hands it to a worker.
+func (rs *restorer) run(job func() error) error {
+	if rs.jobs == nil {
+		return job()
+	}
+	rs.pending.Add(1)
+	select {
+	case rs.jobs <- job:
+		return nil
+	case <-rs.ctx.Done():
+		rs.pending.Done()
+		return rs.ctx.Err()
+	}
+}
+
+// count adds to the result.
+func (rs *restorer) count(n *int) {
+	rs.mu.Lock()
+	*n++
+	rs.mu.Unlock()
+}
+
+// read applies the entries of tr in order.
+func (rs *restorer) read(tr *tar.Reader, prevToken string) error {
 	for first := true; ; first = false {
 		h, err := tr.Next()
 		if err == io.EOF {
 			if first {
-				return res, errors.New("storage: restore: empty archive")
+				return errors.New("storage: restore: empty archive")
 			}
-			return res, nil
+			return nil
 		}
 		if err != nil {
-			return res, fmt.Errorf("storage: restore: %w", err)
+			return fmt.Errorf("storage: restore: %w", err)
+		}
+		if err := rs.ctx.Err(); err != nil {
+			return err
 		}
 		name := h.Name
 		if first != (name == "manifest.json") {
-			return res, fmt.Errorf("storage: restore: %s: manifest.json must come first, once", name)
+			return fmt.Errorf("storage: restore: %s: manifest.json must come first, once", name)
 		}
 		switch {
 		case first:
-			if err := json.NewDecoder(tr).Decode(&res.Manifest); err != nil {
-				return res, fmt.Errorf("storage: restore: manifest: %w", err)
+			if err := json.NewDecoder(tr).Decode(&rs.res.Manifest); err != nil {
+				return fmt.Errorf("storage: restore: manifest: %w", err)
 			}
-			m := res.Manifest
+			m := rs.res.Manifest
 			if m.Format != cas.BackupFormat {
-				return res, fmt.Errorf("storage: restore: backup format %d, want %d", m.Format, cas.BackupFormat)
+				return fmt.Errorf("storage: restore: backup format %d, want %d", m.Format, cas.BackupFormat)
 			}
 			if prevToken != "" && m.Kind == "incremental" && m.Since != prevToken {
-				return res, fmt.Errorf("storage: restore: incremental backup since %s does not follow token %s", m.Since, prevToken)
+				return fmt.Errorf("storage: restore: incremental backup since %s does not follow token %s", m.Since, prevToken)
 			}
 		case strings.HasPrefix(name, "objects/"):
-			want := strings.TrimPrefix(name, "objects/")
-			got, err := c.PutStream(ctx, tr)
-			if err != nil {
-				return res, fmt.Errorf("storage: restore %s: %w", want, err)
+			if err := rs.object(strings.TrimPrefix(name, "objects/"), h.Size, tr); err != nil {
+				return err
 			}
-			if got != want {
-				return res, fmt.Errorf("storage: restore %s: content hashes to %s", want, got)
-			}
-			res.Objects++
 		case strings.HasPrefix(name, "labels/") && strings.HasSuffix(name, ".json"):
 			hash := strings.TrimSuffix(strings.TrimPrefix(name, "labels/"), ".json")
 			var want map[string]string
 			if err := json.NewDecoder(tr).Decode(&want); err != nil {
-				return res, fmt.Errorf("storage: restore labels of %s: %w", hash, err)
+				return fmt.Errorf("storage: restore labels of %s: %w", hash, err)
 			}
-			if err := c.replaceLabels(ctx, hash, want); err != nil {
-				return res, fmt.Errorf("storage: restore labels of %s: %w", hash, err)
+			if err := rs.labels(hash, want); err != nil {
+				return err
 			}
-			res.Labels++
 		case name == "deleted.txt":
-			sc := bufio.NewScanner(tr)
-			for sc.Scan() {
-				hash := strings.TrimSpace(sc.Text())
-				if hash == "" {
-					continue
-				}
-				// A future cut-off: deleted whenever it was put.
-				_, deleted, err := c.DeleteObject(ctx, hash, time.Now().Add(time.Hour))
-				if err != nil {
-					return res, fmt.Errorf("storage: restore: %w", err)
-				}
-				if deleted {
-					res.Deleted++
-				}
-			}
-			if err := sc.Err(); err != nil {
-				return res, fmt.Errorf("storage: restore: deleted.txt: %w", err)
+			if err := rs.deleted(tr); err != nil {
+				return err
 			}
 		default:
-			return res, fmt.Errorf("storage: restore: unknown entry %s", name)
+			return fmt.Errorf("storage: restore: unknown entry %s", name)
 		}
 	}
+}
+
+// object puts the content of the entry objects/<want>: as it is read, or
+// from memory by a worker.
+func (rs *restorer) object(want string, size int64, body io.Reader) error {
+	put := func(body io.Reader) error {
+		got, err := rs.c.PutStream(rs.ctx, body)
+		if err != nil {
+			return fmt.Errorf("storage: restore %s: %w", want, err)
+		}
+		if got != want {
+			return fmt.Errorf("storage: restore %s: content hashes to %s", want, got)
+		}
+		rs.count(&rs.res.Objects)
+		return nil
+	}
+	if rs.jobs == nil || size > restoreBuffer {
+		return put(body)
+	}
+	data := make([]byte, size)
+	if _, err := io.ReadFull(body, data); err != nil {
+		return fmt.Errorf("storage: restore %s: %w", want, err)
+	}
+	done := make(chan struct{})
+	rs.mu.Lock()
+	rs.putting[want] = done
+	rs.mu.Unlock()
+	return rs.run(func() error {
+		err := put(bytes.NewReader(data))
+		rs.fail(err) // before the labels waiting for it go on
+		rs.mu.Lock()
+		delete(rs.putting, want)
+		rs.mu.Unlock()
+		close(done)
+		return err
+	})
+}
+
+// labels sets the object's labels once it is put. Jobs are handed out in
+// order, so its put has a worker already and the wait ends.
+func (rs *restorer) labels(hash string, want map[string]string) error {
+	rs.mu.Lock()
+	done := rs.putting[hash]
+	rs.mu.Unlock()
+	return rs.run(func() error {
+		if done != nil {
+			select {
+			case <-done:
+			case <-rs.ctx.Done():
+			}
+			if err := rs.ctx.Err(); err != nil {
+				return err // its put failed, or another entry
+			}
+		}
+		if err := rs.c.replaceLabels(rs.ctx, hash, want); err != nil {
+			return fmt.Errorf("storage: restore labels of %s: %w", hash, err)
+		}
+		rs.count(&rs.res.Labels)
+		return nil
+	})
+}
+
+// deleted deletes the objects listed in deleted.txt, after everything before
+// it is applied.
+func (rs *restorer) deleted(r io.Reader) error {
+	rs.pending.Wait()
+	if err := rs.ctx.Err(); err != nil {
+		return err
+	}
+	sc := bufio.NewScanner(r)
+	for sc.Scan() {
+		hash := strings.TrimSpace(sc.Text())
+		if hash == "" {
+			continue
+		}
+		err := rs.run(func() error {
+			// A future cut-off: deleted whenever it was put.
+			_, deleted, err := rs.c.DeleteObject(rs.ctx, hash, time.Now().Add(time.Hour))
+			if err != nil {
+				return fmt.Errorf("storage: restore: %w", err)
+			}
+			if deleted {
+				rs.count(&rs.res.Deleted)
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("storage: restore: deleted.txt: %w", err)
+	}
+	return nil
 }
 
 // replaceLabels makes the object's labels exactly want: in one request, or

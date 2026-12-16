@@ -120,7 +120,12 @@ namespace: a full one, then its incrementals in order (it refuses an
 incremental backup that does not follow the previous one). Restored objects
 get the time of the restore as their last-put time. Each object is one
 `POST /objects` and, when it has labels, one `PUT /objects/{hash}/labels`
-(label by label on servers older than that route).
+(label by label on servers older than that route). `--workers` (default 4;
+`client.RestoreWorkers` in Go, default 1) applies that many entries at once:
+the server shares one commit among concurrent writes, so many small objects
+restore much faster. Objects over 4 MiB are put one at a time as they are
+read, labels wait for their object, and `deleted.txt` for everything before
+it.
 
 `cascli backup --dir <dir>` keeps the tokens itself: each run adds the next
 backup to a chain, `<dir>/<UTC time>/0000-full.tar`, `0001-inc.tar`, ...
@@ -347,7 +352,7 @@ page, err := c.ListObjects(ctx, cas.ListOptions{Labels: map[string]string{"kind"
 st, err := c.Status(ctx)                    // needs STATUS
 text, err := c.Metrics(ctx)                 // Prometheus text, needs STATUS
 tar, token, err := c.Backup(ctx, "", true)  // full; pass token as since for the next, incremental one
-res, err := c.Restore(ctx, tar, "")         // previous token, or "" (refuses a broken chain)
+res, err := c.Restore(ctx, tar, "", client.RestoreWorkers(8)) // previous token, or "" (refuses a broken chain)
 ```
 
 ## CLI
@@ -394,7 +399,7 @@ cascli delete "$hash" --unused-before 24h # or an RFC 3339 time
 
 token=$(cascli backup -o full.tar)                         # prints the token
 token=$(cascli backup --since "$token" -o inc-1.tar)       # incremental
-cascli restore full.tar inc-1.tar                          # into the key's namespace
+cascli restore full.tar inc-1.tar                          # into the key's namespace (--workers 4)
 cascli backup --dir /backups/docs                          # next backup of the chain (cron)
 cascli backup --dir /backups/docs --full --keep 3          # new chain, keep 3
 cascli restore --dir /backups/docs                         # whole newest chain

@@ -273,3 +273,27 @@ func TestDeleteRemovesLabels(t *testing.T) {
 		t.Fatalf("labels after re-put = %v, %v", m, err)
 	}
 }
+
+// TestUnchangedLabelsNoCommit checks that a label update that changes nothing
+// writes nothing.
+func TestUnchangedLabelsNoCommit(t *testing.T) {
+	s, _ := Open(t.TempDir())
+	h := putString(t, s, "unchanged")
+	if err := s.SetLabel(h, "k", "v"); err != nil {
+		t.Fatal(err)
+	}
+	dbWrites := func() int64 { st := s.db.Stats(); return st.TxStats.GetWrite() }
+	writes := dbWrites()
+	_ = s.SetLabel(h, "k", "v")
+	_ = s.DeleteLabel(h, "absent")
+	_ = s.ReplaceLabels(h, map[string]string{"k": "v"})
+	if got := dbWrites(); got != writes {
+		t.Fatalf("%d writes for unchanged labels", got-writes)
+	}
+	if err := s.SetLabel(h, "k", "w"); err != nil {
+		t.Fatal(err)
+	}
+	if dbWrites() == writes {
+		t.Fatal("changed label not written")
+	}
+}

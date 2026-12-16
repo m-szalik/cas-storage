@@ -1,12 +1,15 @@
 package client
 
 import (
+	"archive/tar"
 	"bytes"
 	"context"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -240,5 +243,77 @@ func TestRestoreOnOlderServer(t *testing.T) {
 	}
 	if m, _ := dst.Labels(ctx, a); len(m) != 1 || m["kind"] != "a" {
 		t.Fatalf("labels of a = %v", m)
+	}
+}
+
+func TestRestoreConcurrent(t *testing.T) {
+	ctx := context.Background()
+	src := New(newServer(t).URL, WithAPIKey(testKey))
+	var hashes []string
+	for i := range 60 {
+		h, err := src.PutObject(ctx, []byte(fmt.Sprintf("object %d", i)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		hashes = append(hashes, h)
+		if i%2 == 0 {
+			_ = src.SetLabel(ctx, h, "n", strconv.Itoa(i))
+		}
+	}
+	big, err := src.PutStream(ctx, bytes.NewReader(bytes.Repeat([]byte("b"), restoreBuffer+1)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = src.SetLabel(ctx, big, "size", "big")
+	full, token, _ := src.Backup(ctx, "", true)
+	fullData, _ := io.ReadAll(full)
+	_ = full.Close()
+	for _, h := range hashes[:10] {
+		_, _, _ = src.DeleteObject(ctx, h, time.Now().Add(time.Hour))
+	}
+	_ = src.SetLabel(ctx, hashes[11], "late", "yes")
+	inc, _, _ := src.Backup(ctx, token, true)
+	incData, _ := io.ReadAll(inc)
+	_ = inc.Close()
+
+	dst := New(newServer(t).URL, WithAPIKey(testKey))
+	res, err := dst.Restore(ctx, bytes.NewReader(fullData), "", RestoreWorkers(8))
+	if err != nil || res.Objects != 61 || res.Labels != 31 {
+		t.Fatalf("restore full = %+v, %v", res, err)
+	}
+	res, err = dst.Restore(ctx, bytes.NewReader(incData), token, RestoreWorkers(8))
+	if err != nil || res.Deleted != 10 || res.Labels != 1 {
+		t.Fatalf("restore incremental = %+v, %v", res, err)
+	}
+	for i, h := range hashes {
+		ok, _ := dst.HeadObject(ctx, h)
+		if ok != (i >= 10) {
+			t.Fatalf("object %d present = %v", i, ok)
+		}
+	}
+	if m, _ := dst.Labels(ctx, hashes[12]); m["n"] != "12" {
+		t.Fatalf("labels of 12 = %v", m)
+	}
+	if m, _ := dst.Labels(ctx, hashes[11]); len(m) != 1 || m["late"] != "yes" {
+		t.Fatalf("labels of 11 = %v", m)
+	}
+	if m, _ := dst.Labels(ctx, big); m["size"] != "big" {
+		t.Fatalf("labels of big = %v", m)
+	}
+
+	// A bad object stops the restore with its error.
+	var buf bytes.Buffer
+	tw := tar.NewWriter(&buf)
+	add := func(name, body string) {
+		_ = tw.WriteHeader(&tar.Header{Name: name, Mode: 0o644, Size: int64(len(body))})
+		_, _ = tw.Write([]byte(body))
+	}
+	add("manifest.json", `{"format":1,"kind":"full"}`)
+	bad := strings.Repeat("a", 64)
+	add("objects/"+bad, "not a")
+	add("labels/"+bad+".json", `{"k":"v"}`)
+	_ = tw.Close()
+	if _, err := dst.Restore(ctx, &buf, "", RestoreWorkers(4)); err == nil || !strings.Contains(err.Error(), "content hashes to") {
+		t.Fatalf("bad object = %v", err)
 	}
 }

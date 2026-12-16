@@ -238,11 +238,31 @@ func (s *Store) ReplaceLabels(hash string, want map[string]string) error {
 // run more than once, so it must only depend on the map it gets.
 func (s *Store) updateLabels(hash string, change func(map[string]string) bool) error {
 	defer s.lock(hash)()
-	if !s.exists(hash) {
+	// Look first: no change needs no commit, and even an empty one costs two
+	// fsyncs. The lock keeps the labels as seen until the Batch.
+	var found, differs bool
+	err := s.db.View(func(tx *bolt.Tx) error {
+		var err error
+		if _, found, err = getRecord(tx, hash); err != nil || !found {
+			return err
+		}
+		m, err := getLabels(tx, hash)
+		if err != nil {
+			return err
+		}
+		differs = change(m)
+		return nil
+	})
+	switch {
+	case err != nil:
+		return err
+	case !found:
 		return ErrNotFound
+	case !differs:
+		return nil
 	}
 	changed := false
-	err := s.db.Batch(func(tx *bolt.Tx) error {
+	err = s.db.Batch(func(tx *bolt.Tx) error {
 		changed = false
 		m, err := getLabels(tx, hash)
 		if err != nil {
