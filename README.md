@@ -116,6 +116,16 @@ namespace: a full one, then its incrementals in order (it refuses an
 incremental backup that does not follow the previous one). Restored objects
 get the time of the restore as their last-put time.
 
+`cascli backup --dir <dir>` keeps the tokens itself: each run adds the next
+backup to a chain, `<dir>/<UTC time>/0000-full.tar`, `0001-inc.tar`, ...
+(the token to continue from is read from the last file). A new chain with a
+full backup starts with `--full`, with no chain yet, or when the server no
+longer has the changes since the last backup (`410`). A run with no changes
+keeps no file. After a full backup only the newest `--keep` chains stay
+(default 2, the new one included). `cascli restore --dir <dir>` applies the
+whole newest chain. Two runs on one directory at once are not guarded
+against.
+
 ### Compression
 
 With `STORAGE_COMPRESS=true`, text objects (plain text, HTML, XML, JSON;
@@ -236,6 +246,9 @@ cascli delete "$hash" --unused-before 24h # or an RFC 3339 time
 token=$(cascli backup -o full.tar)                         # prints the token
 token=$(cascli backup --since "$token" -o inc-1.tar)       # incremental
 cascli restore full.tar inc-1.tar                          # into the key's namespace
+cascli backup --dir /backups/docs                          # next backup of the chain (cron)
+cascli backup --dir /backups/docs --full --keep 3          # new chain, keep 3
+cascli restore --dir /backups/docs                         # whole newest chain
 cascli status                                              # or --json
 cascli metrics                                             # tables; --raw: Prometheus text
 ```

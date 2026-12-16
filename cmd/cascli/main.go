@@ -260,16 +260,30 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 		},
 	}
 
-	var since, backupOut string
-	var noBlobs bool
+	var since, backupOut, backupDir string
+	var noBlobs, fullBackup bool
+	var keep int
 	backup := &cobra.Command{
 		Use:   "backup",
 		Short: "Write a full or incremental backup (tar) of the key's namespace",
 		Long: "Write a backup of the key's namespace as a tar archive: full, or with --since\n" +
 			"incremental since the token of an earlier backup. The token of this backup is\n" +
-			"printed on stdout when writing to a file (-o), on stderr otherwise. Needs BACKUP.",
+			"printed on stdout when writing to a file (-o), on stderr otherwise. Needs BACKUP.\n\n" +
+			"With --dir the directory keeps the backups and their tokens: each run adds an\n" +
+			"incremental backup to the newest chain, or starts a new chain with a full backup\n" +
+			"(with --full, with no chain yet, or when the server no longer has the changes\n" +
+			"since the last backup). After a full backup only the newest --keep chains stay.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
+			if backupDir != "" {
+				if keep < 1 {
+					return errors.New("--keep must be at least 1")
+				}
+				return backupToDir(cmd.Context(), cl(), backupDir, fullBackup, keep, !noBlobs, cmd.OutOrStdout(), cmd.ErrOrStderr())
+			}
+			if fullBackup || cmd.Flags().Changed("keep") {
+				return errors.New("--full and --keep need --dir")
+			}
 			body, token, err := cl().Backup(cmd.Context(), since, !noBlobs)
 			if err != nil {
 				return err
@@ -282,22 +296,7 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 				_, err = fmt.Fprintln(cmd.ErrOrStderr(), "token:", token)
 				return err
 			}
-			// Written aside and renamed: a cut backup never looks complete.
-			tmp := backupOut + ".part"
-			f, err := os.Create(tmp)
-			if err != nil {
-				return err
-			}
-			if _, err := io.Copy(f, body); err != nil {
-				_ = f.Close()
-				_ = os.Remove(tmp)
-				return err
-			}
-			if err := f.Close(); err != nil {
-				_ = os.Remove(tmp)
-				return err
-			}
-			if err := os.Rename(tmp, backupOut); err != nil {
+			if err := saveBackup(body, backupOut); err != nil {
 				return err
 			}
 			_, err = fmt.Fprintln(cmd.OutOrStdout(), token)
@@ -307,15 +306,33 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 	backup.Flags().StringVar(&since, "since", "", "token of an earlier backup (incremental backup)")
 	backup.Flags().BoolVar(&noBlobs, "no-blobs", false, "leave out objects stored as files on the server")
 	backup.Flags().StringVarP(&backupOut, "output", "o", "", "write to this file instead of stdout")
+	backup.Flags().StringVar(&backupDir, "dir", "", "backup directory: add the next backup there (tokens kept by the directory)")
+	backup.Flags().BoolVar(&fullBackup, "full", false, "with --dir: start a new chain with a full backup")
+	backup.Flags().IntVar(&keep, "keep", 2, "with --dir: chains kept after a full backup, the new one included")
+	backup.MarkFlagsMutuallyExclusive("dir", "since")
+	backup.MarkFlagsMutuallyExclusive("dir", "output")
 
+	var restoreDir string
 	restore := &cobra.Command{
-		Use:   "restore <file|->...",
+		Use:   "restore <file|->... | --dir <dir>",
 		Short: "Apply backups to the key's namespace: a full one, then its incrementals in order",
 		Long: "Apply backups to the key's namespace through the API: a full one, then its\n" +
-			"incrementals in order (each must continue the previous one). Needs CREATE and\n" +
+			"incrementals in order (each must continue the previous one). With --dir, the\n" +
+			"whole newest chain of a backup directory (see backup --dir). Needs CREATE and\n" +
 			"LABEL, and DELETE (on a server allowing deletes) for backups listing deletions.",
-		Args: cobra.MinimumNArgs(1),
+		Args: func(cmd *cobra.Command, args []string) error {
+			if restoreDir != "" {
+				return cobra.NoArgs(cmd, args)
+			}
+			return cobra.MinimumNArgs(1)(cmd, args)
+		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			if restoreDir != "" {
+				var err error
+				if args, err = newestChainFiles(restoreDir); err != nil {
+					return err
+				}
+			}
 			c := cl()
 			prev := ""
 			for _, name := range args {
@@ -342,6 +359,7 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 			return nil
 		},
 	}
+	restore.Flags().StringVar(&restoreDir, "dir", "", "restore the newest chain of this backup directory")
 
 	var statusJSON bool
 	status := &cobra.Command{
@@ -425,4 +443,24 @@ func sortedKeys(m map[string]string) []string {
 	}
 	sort.Strings(keys)
 	return keys
+}
+
+// saveBackup writes body to path, aside first and renamed: a cut backup never
+// looks complete.
+func saveBackup(body io.Reader, path string) error {
+	tmp := path + ".part"
+	f, err := os.Create(tmp)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(f, body); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmp)
+		return err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmp)
+		return err
+	}
+	return os.Rename(tmp, path)
 }

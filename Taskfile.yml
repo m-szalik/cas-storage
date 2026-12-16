@@ -89,6 +89,22 @@ tasks:
     cmds:
       - './bin/cascli backup -o {{.OUT}}{{if .SINCE}} --since {{.SINCE}}{{end}}'
 
+  backup:dir:
+    desc: 'Add the next backup of the namespace of $CAS_API_KEY at $CAS_URL to a backup directory, e.g. task backup:dir DIR=/backups/docs [FULL=true] [KEEP=3]'
+    deps: [build]
+    requires:
+      vars: [DIR]
+    cmds:
+      - './bin/cascli backup --dir {{.DIR}}{{if .FULL}} --full{{end}}{{if .KEEP}} --keep {{.KEEP}}{{end}}'
+
+  restore:dir:
+    desc: 'Restore the newest chain of a backup directory into the namespace of $CAS_API_KEY at $CAS_URL, e.g. task restore:dir DIR=/backups/docs'
+    deps: [build]
+    requires:
+      vars: [DIR]
+    cmds:
+      - './bin/cascli restore --dir {{.DIR}}'
+
   openapi:lint:
     desc: Lint api/openapi.yaml with Redocly (needs npx)
     cmds:

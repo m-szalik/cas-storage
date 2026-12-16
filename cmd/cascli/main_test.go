@@ -233,3 +233,72 @@ func TestParseTime(t *testing.T) {
 		t.Error("negative duration accepted")
 	}
 }
+
+func TestCLIBackupDir(t *testing.T) {
+	src, other, dst := testServer(t), testServer(t), testServer(t)
+	dir := filepath.Join(t.TempDir(), "backups")
+	files := func() []string {
+		t.Helper()
+		var out []string
+		chains, err := loadChains(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range chains {
+			for _, f := range c.files {
+				rel, _ := filepath.Rel(dir, f)
+				out = append(out, filepath.Base(filepath.Dir(rel))+"/"+filepath.Base(rel))
+			}
+		}
+		return out
+	}
+
+	kept := strings.TrimSpace(mustRun(t, src, "kept", "put", "-", "-l", "kind=txt"))
+	mustRun(t, src, "", "backup", "--dir", dir)
+	gone := strings.TrimSpace(mustRun(t, src, "gone", "put", "-"))
+	mustRun(t, src, "", "backup", "--dir", dir)
+	mustRun(t, src, "", "delete", gone, "--unused-before", time.Now().Add(time.Minute).UTC().Format(time.RFC3339))
+	mustRun(t, src, "", "backup", "--dir", dir)
+	if out := mustRun(t, src, "", "backup", "--dir", dir); !strings.Contains(out, "no changes since") {
+		t.Fatalf("unchanged backup printed %q", out)
+	}
+	got := files()
+	if len(got) != 3 || !strings.HasSuffix(got[0], "/0000-full.tar") || !strings.HasSuffix(got[2], "/0002-inc.tar") {
+		t.Fatalf("files = %v", got)
+	}
+
+	out := mustRun(t, dst, "", "restore", "--dir", dir)
+	if strings.Count(out, "backup of t") != 3 {
+		t.Fatalf("restore printed %q", out)
+	}
+	if got := mustRun(t, dst, "", "labels", kept); got != "kind=txt\n" {
+		t.Fatalf("labels = %q", got)
+	}
+	if _, err := run(t, dst, "", "exists", gone); !errors.Is(err, errAbsent) {
+		t.Fatalf("deleted object restored: %v", err)
+	}
+
+	// A token the server does not know (another database) starts a new chain.
+	mustRun(t, other, "", "backup", "--dir", dir)
+	// --full starts one too; --keep 2 removes the oldest chain.
+	out = mustRun(t, src, "", "backup", "--dir", dir, "--full")
+	if !strings.Contains(out, "removed") {
+		t.Fatalf("full backup printed %q", out)
+	}
+	got = files()
+	if len(got) != 2 || !strings.HasSuffix(got[0], "/0000-full.tar") || !strings.HasSuffix(got[1], "/0000-full.tar") {
+		t.Fatalf("files after --full = %v", got)
+	}
+
+	for _, args := range [][]string{
+		{"backup", "--dir", dir, "--since", "x"},
+		{"backup", "--full"},
+		{"backup", "--dir", dir, "--keep", "0"},
+		{"restore", "--dir", dir, "x.tar"},
+		{"restore", "--dir", t.TempDir()},
+	} {
+		if _, err := run(t, src, "", args...); err == nil {
+			t.Fatalf("cascli %v: no error", args)
+		}
+	}
+}
