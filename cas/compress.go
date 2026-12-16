@@ -36,8 +36,8 @@ func compressible(head []byte) bool {
 
 // compressFile gzips the size bytes of in into a new temp file and answers
 // its name when the result is smaller than the original; "" means keep the
-// content as it is.
-func (s *Store) compressFile(in io.ReadSeeker, size int64) (string, error) {
+// content as it is. With sync the temp file is flushed to disk.
+func (s *Store) compressFile(in io.ReadSeeker, size int64, sync bool) (string, error) {
 	if size < minCompressSize || size > maxCompressSize {
 		return "", nil
 	}
@@ -81,8 +81,10 @@ func (s *Store) compressFile(in io.ReadSeeker, size int64) (string, error) {
 	if fi.Size() >= size*9/10 {
 		return "", nil
 	}
-	if err := out.Sync(); err != nil {
-		return "", err
+	if sync {
+		if err := out.Sync(); err != nil {
+			return "", err
+		}
 	}
 	if err := out.Close(); err != nil {
 		return "", err
@@ -171,7 +173,7 @@ func (s *Store) compressBlob(back *storeBackend, b Blob, size int64) (string, er
 		return "", err
 	}
 	defer goutils.CloseQuietly(r)
-	return s.compressFile(r, size)
+	return s.compressFile(r, size, true)
 }
 
 // swapToCompressed replaces the plain blob of hash with the gzip file tmp,

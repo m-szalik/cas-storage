@@ -9,7 +9,7 @@ import (
 )
 
 // TaskStatus is a background task of a store (compress-existing,
-// collect-orphans) or a backup being written. A store keeps its running
+// collect-orphans, move-objects), a backup being written or a restore. A store keeps its running
 // tasks and, of each name with none running, the last finished run, in
 // memory.
 type TaskStatus struct {
@@ -18,10 +18,10 @@ type TaskStatus struct {
 	Detail   string     `json:"detail,omitempty"`
 	Started  time.Time  `json:"started"`
 	Finished *time.Time `json:"finished,omitempty"`
-	Items    int64      `json:"items"`            // objects processed (backup: written)
+	Items    int64      `json:"items"`            // objects processed (backup: written, restore: read)
 	Total    int64      `json:"total,omitempty"`  // objects to process, when known
-	Affected int64      `json:"affected"`         // objects compressed, removed or moved
-	Bytes    int64      `json:"bytes"`            // bytes saved, freed, sent or moved
+	Affected int64      `json:"affected"`         // objects compressed, removed, moved or (restore) new
+	Bytes    int64      `json:"bytes"`            // bytes saved, freed, sent, moved or received
 	Failed   int64      `json:"failed,omitempty"` // objects skipped after an error
 	Error    string     `json:"error,omitempty"`  // also why a task is paused
 }

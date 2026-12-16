@@ -12,7 +12,7 @@ info:
     `X-API-Key: <key>` or `Authorization: Bearer <key>`. A key belongs to one
     namespace, a fully separate store: an object or label of one namespace
     does not exist for the keys of another. A key grants some of the
-    permissions `READ`, `CREATE`, `DELETE`, `LABEL`, `BACKUP` and `STATUS`; each operation names
+    permissions `READ`, `CREATE`, `DELETE`, `LABEL`, `BACKUP`, `RESTORE` and `STATUS`; each operation names
     the one it needs. A missing or unknown key gets `401`, a key without the
     permission `403`.
 
@@ -41,13 +41,14 @@ tags:
 
 paths:
   /objects:
-    post:
+    put:
       tags: [objects]
       operationId: putObject
       summary: Store an object
       description: |
         Stores the request body (streamed, any content). Permission `CREATE`.
-        Putting content that already exists stores nothing new but refreshes
+        Idempotent: the object's id is the hash of its content, so putting the
+        same bytes again creates no new object. Putting content that already exists stores nothing new but refreshes
         its last-put time, which protects it from a `DELETE` with an earlier
         `unused_before`.
       requestBody:
@@ -432,11 +433,12 @@ paths:
         Without `since` it is a full backup: every object with its labels.
         With `since` (the token of an earlier backup) it is incremental: the
         objects put, the labels changed and the objects deleted since then.
-        Applied in order (full, then incrementals), backups rebuild the
-        namespace through the ordinary API (`cascli restore`).
+        Applied in order (full, then incrementals) with `POST /restore`,
+        backups rebuild the namespace.
 
         Entries, in this order:
-        `manifest.json` (format, namespace, kind, since, token, created, blobs);
+        `manifest.json` (format, namespace, kind, since, token, created, blobs,
+        and optionally `objects`: about how many objects the backup holds);
         `objects/<hash>` (content, uncompressed);
         `labels/<hash>.json` (the object's labels; `{}` in an incremental
         backup when they were all removed);
@@ -481,6 +483,71 @@ paths:
           $ref: "#/components/responses/Forbidden"
         "410":
           description: The token is too old or of another database; take a full backup.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /restore:
+    post:
+      tags: [backup]
+      operationId: restore
+      summary: Apply a backup to the namespace
+      description: |
+        Applies a backup (the tar archive of `GET /backup`, of any namespace)
+        to the key's namespace. Permission `RESTORE`. It stores the objects
+        (an object already stored only gets a new last-put time), sets each
+        listed object's labels to exactly the backed-up ones and deletes the
+        objects listed in `deleted.txt` (only on a server allowing deletes).
+        Apply a full backup first, then its incrementals in order.
+
+        The archive has no size limit (`max_upload_size` does not apply). It
+        is read whole before anything is cataloged: the objects' files are
+        written without a sync each, then flushed once, then cataloged in a
+        few large commits. The answer comes when everything is durable;
+        meanwhile the task `restore` of `GET /status` shows the progress. A
+        restore that fails or is cancelled (the connection closed) before
+        that leaves nothing behind; applying the same backup again is safe.
+        One restore runs at a time in a namespace.
+      parameters:
+        - name: prev
+          in: query
+          description: |
+            Token of the backup applied before; an incremental backup whose
+            `since` differs is refused (`409`) before anything is applied.
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          application/x-tar:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: The backup is applied.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/RestoreResult"
+        "400":
+          description: The body is not a valid backup (malformed tar, wrong format, content not matching its hash, invalid labels).
+          content:
+            text/plain:
+              schema:
+                type: string
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            Refused: an incremental backup not following `prev`, deletions on
+            a server not allowing deletes, labels of an object that is
+            neither in the backup nor stored, or another restore running.
           content:
             text/plain:
               schema:
@@ -623,6 +690,26 @@ components:
         existed:
           type: boolean
           description: The content was already stored.
+    RestoreResult:
+      type: object
+      required: [manifest, objects, new, labels, deleted]
+      properties:
+        manifest:
+          type: object
+          description: The backup's `manifest.json`.
+          additionalProperties: true
+        objects:
+          type: integer
+          description: Objects in the backup.
+        new:
+          type: integer
+          description: Of those, the objects not stored before.
+        labels:
+          type: integer
+          description: Objects whose labels were set.
+        deleted:
+          type: integer
+          description: Objects deleted (absent ones not counted).
     DeleteResult:
       type: object
       required: [size, deleted]
@@ -834,13 +921,13 @@ components:
       properties:
         name:
           type: string
-          description: compress-existing, collect-orphans, move-objects or backup.
+          description: compress-existing, collect-orphans, move-objects, backup or restore.
         state:
           type: string
           enum: [running, paused, done, failed, cancelled]
         detail:
           type: string
-          description: 'backup: full, or incremental since a token; ", without blobs".'
+          description: 'backup: full, or incremental since a token; ", without blobs". restore: kind, namespace and since of the backup.'
         started:
           type: string
           format: date-time
@@ -850,19 +937,19 @@ components:
         items:
           type: integer
           format: int64
-          description: Objects processed (backup objects written).
+          description: Objects processed (backup objects written, restore objects read).
         total:
           type: integer
           format: int64
-          description: Objects to process, when known (compress-existing, full backup).
+          description: Objects to process, when known (compress-existing, full backup, restore of a backup that tells).
         affected:
           type: integer
           format: int64
-          description: Objects compressed, removed or moved.
+          description: Objects compressed, removed, moved or (restore) new.
         bytes:
           type: integer
           format: int64
-          description: Bytes saved (compress-existing), freed (collect-orphans), moved (move-objects) or sent (backup).
+          description: Bytes saved (compress-existing), freed (collect-orphans), moved (move-objects), sent (backup) or received (restore).
         failed:
           type: integer
           format: int64

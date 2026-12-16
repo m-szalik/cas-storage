@@ -75,7 +75,7 @@ func TestFullAndIncrementalBackup(t *testing.T) {
 	if names[0] != "manifest.json" {
 		t.Fatalf("first entry %s", names[0])
 	}
-	if m := manifestOf(t, files); m.Kind != "full" || m.Token != full.Token() || m.Namespace != "ns" || !m.Blobs {
+	if m := manifestOf(t, files); m.Kind != "full" || m.Token != full.Token() || m.Namespace != "ns" || !m.Blobs || m.Objects != 4 {
 		t.Fatalf("manifest %+v", m)
 	}
 	for hash, want := range map[string][]byte{small: []byte(`{"a":1}`), text: xmlDoc, file: big, gone: []byte("to be deleted")} {
@@ -99,7 +99,7 @@ func TestFullAndIncrementalBackup(t *testing.T) {
 		t.Fatal(err)
 	}
 	files, names = backupEntries(t, inc, true)
-	if m := manifestOf(t, files); m.Kind != "incremental" || m.Since != full.Token() || m.Token != inc.Token() {
+	if m := manifestOf(t, files); m.Kind != "incremental" || m.Since != full.Token() || m.Token != inc.Token() || m.Objects != 1 {
 		t.Fatalf("manifest %+v", m)
 	}
 	want := []string{"manifest.json", "objects/" + added, "labels/" + added + ".json"}

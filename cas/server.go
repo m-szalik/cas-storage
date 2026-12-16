@@ -51,7 +51,7 @@ func storeOf(r *http.Request) *Store { return accessOf(r).store }
 // an API key (X-API-Key or Authorization: Bearer) and works on that key's
 // namespace: 401 for a missing or unknown key, 403 without the permission.
 //
-//	POST   /objects        store bytes, returns {hash,size,existed}       CREATE
+//	PUT    /objects        store bytes, returns {hash,size,existed}       CREATE
 //	GET    /objects/{hash}  stream object (supports Range), 404 if absent  READ
 //	HEAD   /objects/{hash}  existence + size                               READ
 //	DELETE /objects/{hash}?unused_before=<RFC 3339>                        DELETE
@@ -70,6 +70,11 @@ func storeOf(r *http.Request) *Store { return accessOf(r).store }
 //	                        tar stream: full, or incremental since a token;
 //	                        X-Backup-Token answers the next since; 410 when
 //	                        the token is too old (take a full backup)
+//	POST   /restore?prev=<token>                                            RESTORE
+//	                        body = a backup (tar): applies it, syncs once,
+//	                        200 {manifest,objects,new,labels,deleted};
+//	                        400 not a backup, 409 refused (chain, deletes,
+//	                        labels of an absent object, a restore running)
 //	GET    /status          version, uptime, the namespace's counts       STATUS
 //	GET    /metrics         Prometheus metrics of the namespace and the   STATUS
 //	                        instance (all namespaces: MetricsHandler)
@@ -117,7 +122,7 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 		})
 	}
 
-	handle("POST /objects", PermCreate, func(w http.ResponseWriter, r *http.Request) {
+	handle("PUT /objects", PermCreate, func(w http.ResponseWriter, r *http.Request) {
 		store := storeOf(r)
 		body := r.Body
 		if store.MaxUploadSize > 0 {
@@ -304,6 +309,29 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 			panic(http.ErrAbortHandler)
 		}
 		log.Info("backup written", "namespace", accessOf(r).namespace, "since", q.Get("since"), "token", b.Token())
+	})
+
+	handle("POST /restore", PermRestore, func(w http.ResponseWriter, r *http.Request) {
+		ns := accessOf(r).namespace
+		res, err := storeOf(r).Restore(r.Context(), r.Body, r.URL.Query().Get("prev"), allowDelete)
+		switch {
+		case err != nil && r.Context().Err() != nil:
+			log.Warn("restore cancelled", "namespace", ns, "err", err)
+			return
+		case errors.Is(err, ErrBadArchive):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		case errors.Is(err, ErrRestoreRefused):
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		case err != nil:
+			log.Error("restore", "namespace", ns, "err", err)
+			http.Error(w, "restore failed: "+err.Error(), http.StatusInternalServerError)
+			return
+		}
+		log.Info("backup restored", "namespace", ns, "kind", res.Manifest.Kind, "objects", res.Objects,
+			"new", res.New, "labels", res.Labels, "deleted", res.Deleted)
+		writeJSON(w, res)
 	})
 
 	handle("GET /status", PermStatus, func(w http.ResponseWriter, r *http.Request) {

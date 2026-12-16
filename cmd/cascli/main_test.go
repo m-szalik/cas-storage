@@ -32,7 +32,7 @@ func testHandler(t *testing.T) http.Handler {
 	auth, err := cas.Config{
 		Namespaces: map[string]cas.NamespaceConfig{"t": {}},
 		Keys: []cas.KeyConfig{{Key: testKey, Namespace: "t",
-			Permissions: []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermDelete, cas.PermLabel, cas.PermBackup, cas.PermStatus}}},
+			Permissions: []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermDelete, cas.PermLabel, cas.PermBackup, cas.PermStatus, cas.PermRestore}}},
 	}.Open(t.TempDir(), false)
 	if err != nil {
 		t.Fatal(err)
@@ -151,8 +151,8 @@ func TestCLIBackupRestore(t *testing.T) {
 	mustRun(t, src, "", "backup", "--since", token, "-o", inc)
 
 	out := mustRun(t, dst, "", "restore", full, inc)
-	if !strings.Contains(out, "full backup of t: 2 objects, 1 label sets, 0 deleted") ||
-		!strings.Contains(out, "incremental backup of t: 0 objects, 0 label sets, 1 deleted") {
+	if !strings.Contains(out, "full backup of t: 2 objects (2 new), 1 label sets, 0 deleted") ||
+		!strings.Contains(out, "incremental backup of t: 0 objects (0 new), 0 label sets, 1 deleted") {
 		t.Fatalf("restore printed %q", out)
 	}
 	if got := mustRun(t, dst, "", "labels", hash); got != "kind=txt\n" {
@@ -164,6 +164,15 @@ func TestCLIBackupRestore(t *testing.T) {
 	// Two incrementals in a row that do not follow each other are refused.
 	if _, err := run(t, dst, "", "restore", inc, inc); err == nil {
 		t.Fatal("broken chain restored")
+	}
+	// A failed restore is an error, with the server's reason.
+	bad := filepath.Join(dir, "bad.tar")
+	if err := os.WriteFile(bad, []byte("not a tar archive"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := run(t, dst, "", "restore", bad); err == nil || !strings.Contains(err.Error(), "400") ||
+		!strings.Contains(err.Error(), "invalid backup archive") {
+		t.Fatalf("bad archive restore = %v", err)
 	}
 	if _, err := os.Stat(full + ".part"); !os.IsNotExist(err) {
 		t.Fatal("temp file left")
@@ -188,7 +197,7 @@ func TestCLIMetrics(t *testing.T) {
 	url := testServer(t)
 	mustRun(t, url, "metric data", "put", "-")
 	out := mustRun(t, url, "", "metrics")
-	for _, want := range []string{"received   11 B", "/objects  POST    201   1", "ROUTE     REQUESTS  AVG"} {
+	for _, want := range []string{"received   11 B", "/objects  PUT     201   1", "ROUTE     REQUESTS  AVG"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("metrics lack %q:\n%s", want, out)
 		}
@@ -346,6 +355,8 @@ func TestTaskLine(t *testing.T) {
 			"compress-existing  running    50/200 objects (25%), 7 compressed, saved 2.0 KiB, for 10s"},
 		{cas.TaskStatus{Name: "backup", State: "failed", Detail: "full", Started: start, Finished: &end, Items: 3, Bytes: 10, Error: "broken pipe"},
 			"backup             failed     3 objects, 10 B sent, full, took 1m30s, finished 2026-12-16T07:01:30Z: broken pipe"},
+		{cas.TaskStatus{Name: "restore", State: "running", Detail: "full of docs", Started: start, Items: 5, Total: 10, Affected: 4, Bytes: 4096},
+			"restore            running    5/10 objects (50%), 4 new, 4.0 KiB received, full of docs, for 10s"},
 	} {
 		if got := taskLine(c.task, start.Add(10*time.Second)); got != c.want {
 			t.Errorf("taskLine = %q, want %q", got, c.want)
@@ -394,7 +405,7 @@ func TestCLIPack(t *testing.T) {
 
 	srv := testServer(t)
 	got := mustRun(t, srv, "", "restore", out)
-	if !strings.Contains(got, "full backup of packed files: 2 objects, 1 label sets, 0 deleted") {
+	if !strings.Contains(got, "full backup of packed files: 2 objects (2 new), 1 label sets, 0 deleted") {
 		t.Fatalf("restore printed %q", got)
 	}
 	same := strings.TrimSpace(mustRun(t, srv, "same", "put", "-"))

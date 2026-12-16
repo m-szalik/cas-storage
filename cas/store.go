@@ -73,8 +73,10 @@ type Store struct {
 	dirty atomic.Bool
 	// counts are the object counts for /status and /metrics.
 	counts counts
-	// tasks are the background tasks and backups, for /status.
+	// tasks are the background tasks, backups and restores, for /status.
 	tasks tasks
+	// restoring: a Restore is running.
+	restoring atomic.Bool
 }
 
 // ObjectInfo describes a stored object.
@@ -175,7 +177,7 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 	src, b := tmpName, Blob{Hash: hash}
 	dst := s.backends[s.defaultLoc]
 	if s.Compress && !inline && !dst.plainOnly() && !s.exists(hash) {
-		gz, err := s.compressFile(tmp, size)
+		gz, err := s.compressFile(tmp, size, true)
 		if err != nil {
 			_ = tmp.Close()
 			return "", 0, false, fmt.Errorf("cas: compress: %w", err)

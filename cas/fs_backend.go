@@ -50,6 +50,20 @@ func notFound(err error) error {
 }
 
 func (f *FSBackend) Import(path string, b Blob, mtime time.Time) error {
+	if err := f.importFile(path, b, mtime); err != nil {
+		return err
+	}
+	// The new name is durable only once its directory is synced: without it
+	// a power loss could lose an object already answered as created.
+	if err := syncDir(filepath.Dir(f.path(b))); err != nil {
+		return fmt.Errorf("cas: sync shard: %w", err)
+	}
+	return nil
+}
+
+// importFile is Import without the sync of the blob's directory: the blob is
+// durable only after a sync of the file system (see syncFS).
+func (f *FSBackend) importFile(path string, b Blob, mtime time.Time) error {
 	dst := f.path(b)
 	if err := os.Chtimes(path, mtime, mtime); err != nil {
 		return err
@@ -68,11 +82,6 @@ func (f *FSBackend) Import(path string, b Blob, mtime time.Time) error {
 			return err
 		}
 		_ = os.Remove(path)
-	}
-	// The new name is durable only once its directory is synced: without it
-	// a power loss could lose an object already answered as created.
-	if err := syncDir(filepath.Dir(dst)); err != nil {
-		return fmt.Errorf("cas: sync shard: %w", err)
 	}
 	return nil
 }

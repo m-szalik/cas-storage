@@ -89,6 +89,8 @@ func taskLine(t cas.TaskStatus, now time.Time) string {
 		s += fmt.Sprintf(", %d removed, freed %s", t.Affected, humanBytes(t.Bytes))
 	case "move-objects":
 		s += fmt.Sprintf(", %d moved (%s)", t.Affected, humanBytes(t.Bytes))
+	case "restore":
+		s += fmt.Sprintf(", %d new, %s received", t.Affected, humanBytes(t.Bytes))
 	default:
 		s += ", " + humanBytes(t.Bytes) + " sent"
 	}

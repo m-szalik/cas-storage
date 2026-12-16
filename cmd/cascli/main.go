@@ -358,16 +358,15 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 	backup.MarkFlagsMutuallyExclusive("dir", "output")
 
 	var restoreDir string
-	var restoreWorkers int
 	restore := &cobra.Command{
 		Use:   "restore <file|->... | --dir <dir>",
 		Short: "Apply backups to the key's namespace: a full one, then its incrementals in order",
-		Long: "Apply backups to the key's namespace through the API: a full one, then its\n" +
-			"incrementals in order (each must continue the previous one). With --dir, the\n" +
-			"whole newest chain of a backup directory (see backup --dir). Needs CREATE and\n" +
-			"LABEL, and DELETE (on a server allowing deletes) for backups listing deletions.\n" +
-			"--workers applies that many entries at once (objects up to 4 MiB), which is\n" +
-			"much faster for many small objects; 1 applies them one after another.",
+		Long: "Apply backups to the key's namespace: a full one, then its incrementals in\n" +
+			"order (each must continue the previous one). With --dir, the whole newest chain\n" +
+			"of a backup directory (see backup --dir). Each backup is sent to the server,\n" +
+			"which applies it in one go (progress: cascli status). Needs RESTORE; a backup\n" +
+			"listing deletions needs a server allowing deletes. A failed restore can be run\n" +
+			"again.",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if restoreDir != "" {
 				return cobra.NoArgs(cmd, args)
@@ -375,9 +374,6 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 			return cobra.MinimumNArgs(1)(cmd, args)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
-			if restoreWorkers < 1 {
-				return errors.New("--workers must be at least 1")
-			}
 			if restoreDir != "" {
 				var err error
 				if args, err = newestChainFiles(restoreDir); err != nil {
@@ -396,7 +392,7 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 					defer goutils.CloseQuietly(f)
 					r = f
 				}
-				res, err := c.Restore(cmd.Context(), r, prev, client.RestoreWorkers(restoreWorkers))
+				res, err := c.Restore(cmd.Context(), r, prev)
 				if err != nil {
 					return fmt.Errorf("%s: %w", name, err)
 				}
@@ -406,8 +402,8 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 				if of == "" {
 					of = "packed files" // cascli pack
 				}
-				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s backup of %s: %d objects, %d label sets, %d deleted\n",
-					name, m.Kind, of, res.Objects, res.Labels, res.Deleted); err != nil {
+				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s backup of %s: %d objects (%d new), %d label sets, %d deleted\n",
+					name, m.Kind, of, res.Objects, res.New, res.Labels, res.Deleted); err != nil {
 					return err
 				}
 			}
@@ -415,7 +411,6 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 		},
 	}
 	restore.Flags().StringVar(&restoreDir, "dir", "", "restore the newest chain of this backup directory")
-	restore.Flags().IntVar(&restoreWorkers, "workers", 4, "entries applied at once")
 
 	var statusJSON bool
 	status := &cobra.Command{

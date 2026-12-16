@@ -24,12 +24,13 @@ type Permission string
 
 // Permissions a key can be granted.
 const (
-	PermRead   Permission = "READ"   // GET/HEAD objects, read labels, search
-	PermCreate Permission = "CREATE" // POST objects
-	PermDelete Permission = "DELETE" // DELETE objects
-	PermLabel  Permission = "LABEL"  // set and delete labels
-	PermBackup Permission = "BACKUP" // read full and incremental backups
-	PermStatus Permission = "STATUS" // read the namespace's status and metrics
+	PermRead    Permission = "READ"    // GET/HEAD objects, read labels, search
+	PermCreate  Permission = "CREATE"  // PUT objects
+	PermDelete  Permission = "DELETE"  // DELETE objects
+	PermLabel   Permission = "LABEL"   // set and delete labels
+	PermBackup  Permission = "BACKUP"  // read full and incremental backups
+	PermStatus  Permission = "STATUS"  // read the namespace's status and metrics
+	PermRestore Permission = "RESTORE" // apply a backup (POST /restore)
 )
 
 const minKeyLen = 16
@@ -38,7 +39,7 @@ var namespaceRe = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
 
 // Config is the YAML configuration: the namespaces and the API keys.
 type Config struct {
-	// MaxUploadSize caps a POST /objects body; unset means
+	// MaxUploadSize caps a PUT /objects body; unset means
 	// DefaultMaxUploadSize, 0 no limit.
 	MaxUploadSize *ByteSize `yaml:"max_upload_size"`
 	// InlineMaxSize: objects up to this size are kept in the catalog
@@ -321,7 +322,7 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 		a := &access{sum: sha256.Sum256([]byte(k.Key)), namespace: k.Namespace, perms: map[Permission]bool{}}
 		for _, p := range k.Permissions {
 			switch p {
-			case PermRead, PermCreate, PermDelete, PermLabel, PermBackup, PermStatus:
+			case PermRead, PermCreate, PermDelete, PermLabel, PermBackup, PermStatus, PermRestore:
 				a.perms[p] = true
 			default:
 				return nil, fmt.Errorf("key #%d: unknown permission %q", i+1, p)

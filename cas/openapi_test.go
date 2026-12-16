@@ -28,12 +28,12 @@ func TestOpenAPIMatchesHandler(t *testing.T) {
 
 	s, _ := Open(t.TempDir())
 	h := withTestKey(Handler(testAuth(s), slog.New(slog.DiscardHandler), true))
-	_, body := call(t, h, "POST", "/objects", "spec object")
+	_, body := call(t, h, "PUT", "/objects", "spec object")
 	hash := body[strings.Index(body, `"hash":"`)+8:][:64]
 
 	// A valid request for each operation, by "METHOD path".
 	requests := map[string]struct{ target, body string }{
-		"POST /objects":                       {"/objects", "content"},
+		"PUT /objects":                        {"/objects", "content"},
 		"GET /objects":                        {"/objects?label=kind=pdf", ""},
 		"GET /list":                           {"/list", ""},
 		"GET /objects/{hash}":                 {"/objects/" + hash, ""},
@@ -44,6 +44,7 @@ func TestOpenAPIMatchesHandler(t *testing.T) {
 		"DELETE /objects/{hash}/labels/{key}": {"/objects/" + hash + "/labels/kind", ""},
 		"DELETE /objects/{hash}":              {"/objects/" + hash + "?unused_before=2000-01-01T00:00:00Z", ""},
 		"GET /backup":                         {"/backup", ""},
+		"POST /restore":                       {"/restore", string(archive("manifest.json", `{"format":1,"kind":"full"}`, "objects/"+hash, "spec object"))},
 		"GET /status":                         {"/status", ""},
 		"GET /metrics":                        {"/metrics", ""},
 		"GET /healthz":                        {"/healthz", ""},

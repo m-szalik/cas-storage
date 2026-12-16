@@ -7,6 +7,31 @@ Helm chart are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `POST /restore` applies a backup on the server (new permission `RESTORE`):
+  the whole archive is read, its files are flushed with one `syncfs` and
+  everything is cataloged in a few large commits, instead of an fsync per
+  object. Its progress is the task `restore` in `/status` and
+  `cascli status`. A restore that fails or is cancelled before the commits
+  leaves nothing behind; sending the backup again is safe.
+- `manifest.json` of a backup has an optional `objects` field (about how many
+  objects it holds), the total of a restore's progress. `cascli pack` sets it.
+
+### Changed
+
+- **Breaking:** `cascli restore` and `client.Restore` send the backup to
+  `POST /restore` instead of applying it through the object and label API,
+  so the key needs `RESTORE` and the server must be of this version.
+  `client.RestoreWorkers`, `client.RestoreResult` (now `cas.RestoreResult`,
+  with `New`) and `cascli restore --workers` are gone.
+
+- **Breaking:** an object is stored with `PUT /objects` instead of
+  `POST /objects` (storing the same content twice creates no new object, so
+  the operation is idempotent). `POST /objects` is gone (`405`). The Go client,
+  `cascli` and the `cas` backend send `PUT`, so they need a server of this
+  version.
+
 ## [0.4.1] - 2026-12-16
 
 ### Fixed

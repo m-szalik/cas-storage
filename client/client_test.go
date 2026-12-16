@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
@@ -23,7 +22,7 @@ const testKey = "client-key-0123456789"
 func newServer(t *testing.T, perms ...cas.Permission) *httptest.Server {
 	t.Helper()
 	if len(perms) == 0 {
-		perms = []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermDelete, cas.PermLabel, cas.PermBackup}
+		perms = []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermDelete, cas.PermLabel, cas.PermBackup, cas.PermRestore}
 	}
 	auth, err := cas.Config{
 		Namespaces: map[string]cas.NamespaceConfig{"test": {}},
@@ -211,42 +210,7 @@ func TestBackupAndRestore(t *testing.T) {
 	}
 }
 
-// TestRestoreOnOlderServer restores labels label by label on a server
-// without PUT /objects/{hash}/labels.
-func TestRestoreOnOlderServer(t *testing.T) {
-	ctx := context.Background()
-	src := New(newServer(t).URL, WithAPIKey(testKey))
-	a, _ := src.PutObject(ctx, []byte("object a"))
-	_ = src.SetLabel(ctx, a, "kind", "a")
-	full, _, err := src.Backup(ctx, "", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	data, _ := io.ReadAll(full)
-	_ = full.Close()
-
-	newer := newServer(t)
-	older := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/labels") {
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		newer.Config.Handler.ServeHTTP(w, r)
-	}))
-	t.Cleanup(older.Close)
-	dst := New(older.URL, WithAPIKey(testKey))
-	_, _ = dst.PutObject(ctx, []byte("object a"))
-	_ = dst.SetLabel(ctx, a, "stale", "x")
-
-	if res, err := dst.Restore(ctx, bytes.NewReader(data), ""); err != nil || res.Labels != 1 {
-		t.Fatalf("restore = %+v, %v", res, err)
-	}
-	if m, _ := dst.Labels(ctx, a); len(m) != 1 || m["kind"] != "a" {
-		t.Fatalf("labels of a = %v", m)
-	}
-}
-
-func TestRestoreConcurrent(t *testing.T) {
+func TestRestoreMany(t *testing.T) {
 	ctx := context.Background()
 	src := New(newServer(t).URL, WithAPIKey(testKey))
 	var hashes []string
@@ -260,7 +224,7 @@ func TestRestoreConcurrent(t *testing.T) {
 			_ = src.SetLabel(ctx, h, "n", strconv.Itoa(i))
 		}
 	}
-	big, err := src.PutStream(ctx, bytes.NewReader(bytes.Repeat([]byte("b"), restoreBuffer+1)))
+	big, err := src.PutStream(ctx, bytes.NewReader(bytes.Repeat([]byte("b"), 4<<20+1)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -277,11 +241,11 @@ func TestRestoreConcurrent(t *testing.T) {
 	_ = inc.Close()
 
 	dst := New(newServer(t).URL, WithAPIKey(testKey))
-	res, err := dst.Restore(ctx, bytes.NewReader(fullData), "", RestoreWorkers(8))
+	res, err := dst.Restore(ctx, bytes.NewReader(fullData), "")
 	if err != nil || res.Objects != 61 || res.Labels != 31 {
 		t.Fatalf("restore full = %+v, %v", res, err)
 	}
-	res, err = dst.Restore(ctx, bytes.NewReader(incData), token, RestoreWorkers(8))
+	res, err = dst.Restore(ctx, bytes.NewReader(incData), token)
 	if err != nil || res.Deleted != 10 || res.Labels != 1 {
 		t.Fatalf("restore incremental = %+v, %v", res, err)
 	}
@@ -301,7 +265,7 @@ func TestRestoreConcurrent(t *testing.T) {
 		t.Fatalf("labels of big = %v", m)
 	}
 
-	// A bad object stops the restore with its error.
+	// A bad object stops the restore; the error says why.
 	var buf bytes.Buffer
 	tw := tar.NewWriter(&buf)
 	add := func(name, body string) {
@@ -313,7 +277,7 @@ func TestRestoreConcurrent(t *testing.T) {
 	add("objects/"+bad, "not a")
 	add("labels/"+bad+".json", `{"k":"v"}`)
 	_ = tw.Close()
-	if _, err := dst.Restore(ctx, &buf, "", RestoreWorkers(4)); err == nil || !strings.Contains(err.Error(), "content hashes to") {
+	if _, err := dst.Restore(ctx, &buf, ""); err == nil || !strings.Contains(err.Error(), "content hashes to") {
 		t.Fatalf("bad object = %v", err)
 	}
 }

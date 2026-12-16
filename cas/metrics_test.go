@@ -17,7 +17,7 @@ func TestMetrics(t *testing.T) {
 	auth := testAuth(docs)
 	auth.Namespaces["other"] = other
 	h := withTestKey(Handler(auth, slog.New(slog.DiscardHandler), false))
-	_, body := call(t, h, http.MethodPost, "/objects", "metric object")
+	_, body := call(t, h, http.MethodPut, "/objects", "metric object")
 	hash := body[strings.Index(body, `"hash":"`)+8:][:64]
 	call(t, h, http.MethodGet, "/objects/"+hash, "")
 	call(t, h, http.MethodPut, "/objects/"+hash+"/labels/kind", "x")
@@ -30,7 +30,7 @@ func TestMetrics(t *testing.T) {
 	}
 	for _, want := range []string{
 		`cas_build_info{version="dev"} 1`,
-		`cas_http_requests_total{namespace="test",route="/objects",method="POST",code="201"} 1`,
+		`cas_http_requests_total{namespace="test",route="/objects",method="PUT",code="201"} 1`,
 		`cas_http_requests_total{namespace="test",route="/objects/{hash}",method="GET",code="200"} 1`,
 		`cas_http_requests_total{namespace="test",route="/objects/{hash}/labels/{key}",method="PUT",code="204"} 1`,
 		`cas_http_request_bytes_total{namespace="test"} 14`,

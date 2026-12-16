@@ -18,7 +18,7 @@ const testKey = "test-key-0123456789"
 // testAuth grants testKey perms (all when none given) on s as namespace "test".
 func testAuth(s *Store, perms ...Permission) *Auth {
 	if len(perms) == 0 {
-		perms = []Permission{PermRead, PermCreate, PermDelete, PermLabel, PermBackup, PermStatus}
+		perms = []Permission{PermRead, PermCreate, PermDelete, PermLabel, PermBackup, PermStatus, PermRestore}
 	}
 	a := &access{sum: sha256.Sum256([]byte(testKey)), namespace: "test", store: s, perms: map[Permission]bool{}}
 	for _, p := range perms {
@@ -101,8 +101,8 @@ func TestHealthzNeedsNoKey(t *testing.T) {
 	if code, body := call(t, h, http.MethodGet, "/healthz", ""); code != http.StatusOK || body != "ok" {
 		t.Fatalf("healthz = %d %q", code, body)
 	}
-	if code, _ := call(t, h, http.MethodPost, "/objects", "x"); code != http.StatusUnauthorized {
-		t.Fatalf("POST without keys = %d, want 401", code)
+	if code, _ := call(t, h, http.MethodPut, "/objects", "x"); code != http.StatusUnauthorized {
+		t.Fatalf("PUT without keys = %d, want 401", code)
 	}
 }
 
@@ -118,12 +118,13 @@ func TestPermissions(t *testing.T) {
 		{PermRead, http.MethodHead, obj},
 		{PermRead, http.MethodGet, obj + "/labels"},
 		{PermRead, http.MethodGet, "/objects?label=k"},
-		{PermCreate, http.MethodPost, "/objects"},
+		{PermCreate, http.MethodPut, "/objects"},
 		{PermDelete, http.MethodDelete, obj + "?unused_before=2000-01-01T00:00:00Z"},
 		{PermLabel, http.MethodPut, obj + "/labels/k"},
 		{PermLabel, http.MethodDelete, obj + "/labels/k"},
+		{PermRestore, http.MethodPost, "/restore"},
 	}
-	for _, granted := range []Permission{PermRead, PermCreate, PermDelete, PermLabel} {
+	for _, granted := range []Permission{PermRead, PermCreate, PermDelete, PermLabel, PermRestore} {
 		h := withTestKey(Handler(testAuth(s, granted), slog.New(slog.DiscardHandler), true))
 		for _, rt := range routes {
 			code, _ := call(t, h, rt.method, rt.path, "v")
@@ -137,10 +138,10 @@ func TestPermissions(t *testing.T) {
 func TestLabelsAndSearch(t *testing.T) {
 	s, _ := Open(t.TempDir())
 	h := withTestKey(Handler(testAuth(s), slog.New(slog.DiscardHandler), false))
-	_, out := call(t, h, http.MethodPost, "/objects", "one")
+	_, out := call(t, h, http.MethodPut, "/objects", "one")
 	var put PutResult
 	_ = json.Unmarshal([]byte(out), &put)
-	_, out = call(t, h, http.MethodPost, "/objects", "two")
+	_, out = call(t, h, http.MethodPut, "/objects", "two")
 	var put2 PutResult
 	_ = json.Unmarshal([]byte(out), &put2)
 	obj := "/objects/" + put.Hash
@@ -223,7 +224,7 @@ func TestLabelsAndSearch(t *testing.T) {
 
 func TestNamespacesAreIsolated(t *testing.T) {
 	h, keyA, keyB := twoNamespaces(t)
-	code, out := call(t, h, http.MethodPost, "/objects", "only in a", "X-API-Key", keyA)
+	code, out := call(t, h, http.MethodPut, "/objects", "only in a", "X-API-Key", keyA)
 	if code != http.StatusCreated {
 		t.Fatalf("put = %d", code)
 	}
@@ -252,7 +253,7 @@ func TestNamespacesAreIsolated(t *testing.T) {
 		t.Fatalf("search in b found a's object: %q", body)
 	}
 	// Same content put in b is a separate copy, created there.
-	if code, _ := call(t, h, http.MethodPost, "/objects", "only in a", "X-API-Key", keyB); code != http.StatusCreated {
+	if code, _ := call(t, h, http.MethodPut, "/objects", "only in a", "X-API-Key", keyB); code != http.StatusCreated {
 		t.Fatalf("put in b = %d, want 201", code)
 	}
 	if code, body := call(t, h, http.MethodGet, obj+"/labels", "", "X-API-Key", keyB); code != http.StatusOK || strings.TrimSpace(body) != "{}" {
@@ -265,7 +266,7 @@ func TestRequestLogHasNamespaceNotKey(t *testing.T) {
 	s, _ := Open(t.TempDir())
 	var buf bytes.Buffer
 	h := withTestKey(Handler(testAuth(s), slog.New(slog.NewTextHandler(&buf, nil)), false))
-	call(t, h, http.MethodPost, "/objects", "x")
+	call(t, h, http.MethodPut, "/objects", "x")
 	out, _ := io.ReadAll(&buf)
 	if !strings.Contains(string(out), "namespace=test") || strings.Contains(string(out), testKey) {
 		t.Fatalf("log = %s", out)
@@ -279,14 +280,14 @@ func TestPutRejectsTooLargeUpload(t *testing.T) {
 	}
 	s.MaxUploadSize = 10
 	h := withTestKey(Handler(testAuth(s), slog.New(slog.DiscardHandler), false))
-	if code, _ := call(t, h, "POST", "/objects", "0123456789"); code != http.StatusCreated {
+	if code, _ := call(t, h, "PUT", "/objects", "0123456789"); code != http.StatusCreated {
 		t.Fatalf("at the limit: %d", code)
 	}
-	if code, _ := call(t, h, "POST", "/objects", "0123456789a"); code != http.StatusRequestEntityTooLarge {
+	if code, _ := call(t, h, "PUT", "/objects", "0123456789a"); code != http.StatusRequestEntityTooLarge {
 		t.Fatalf("over the limit (Content-Length): %d", code)
 	}
 	// Without Content-Length (chunked) the limit cuts the stream.
-	req := httptest.NewRequest("POST", "/objects", io.MultiReader(strings.NewReader("01234"), strings.NewReader("56789abc")))
+	req := httptest.NewRequest("PUT", "/objects", io.MultiReader(strings.NewReader("01234"), strings.NewReader("56789abc")))
 	req.ContentLength = -1
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, req)

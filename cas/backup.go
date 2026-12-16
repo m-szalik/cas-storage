@@ -53,6 +53,9 @@ type BackupManifest struct {
 	Created   time.Time `json:"created"`
 	// Blobs is false when objects stored as blobs (not inline) were left out.
 	Blobs bool `json:"blobs"`
+	// Objects is about how many objects the backup holds, for the progress
+	// of a restore; 0 when unknown (optional).
+	Objects int64 `json:"objects,omitempty"`
 }
 
 // Backup is one backup about to be written.
@@ -105,13 +108,25 @@ func (b *Backup) WriteTo(ctx context.Context, w io.Writer, namespace string, blo
 	m := BackupManifest{Format: BackupFormat, Namespace: namespace, Kind: "full",
 		Token: b.Token(), Created: time.Now().UTC(), Blobs: blobs}
 	detail, total := "full", int64(0)
+	var put map[string]bool
 	if b.full {
 		b.s.counts.mu.Lock()
-		total = b.s.counts.objects
+		total, m.Objects = b.s.counts.objects, b.s.counts.objects
+		if !blobs {
+			m.Objects = b.s.counts.inline
+		}
 		b.s.counts.mu.Unlock()
 	} else {
 		m.Kind, m.Since = "incremental", fmt.Sprintf("%s-%d", b.id, b.since)
 		detail = "incremental since " + m.Since
+		if put, err = b.changes(); err != nil {
+			return err
+		}
+		for _, content := range put {
+			if content {
+				m.Objects++
+			}
+		}
 	}
 	if !blobs {
 		detail += ", without blobs"
@@ -131,7 +146,7 @@ func (b *Backup) WriteTo(ctx context.Context, w io.Writer, namespace string, blo
 			return b.writeObject(tw, hash, rec, true, blobs)
 		})
 	} else {
-		err = b.writeChanges(ctx, tw, blobs)
+		err = b.writeChanges(ctx, tw, put, blobs)
 	}
 	if err != nil {
 		return err
@@ -139,10 +154,10 @@ func (b *Backup) WriteTo(ctx context.Context, w io.Writer, namespace string, blo
 	return tw.Close()
 }
 
-// writeChanges writes what the change log lists after since: the objects put
-// and relabelled that still exist, then deleted.txt with the others.
-func (b *Backup) writeChanges(ctx context.Context, tw *tar.Writer, blobs bool) error {
-	put := map[string]bool{} // hash -> content to write (false: labels only)
+// changes answers the objects the change log lists after since: hash ->
+// content to write (false: labels only).
+func (b *Backup) changes() (map[string]bool, error) {
+	put := map[string]bool{}
 	from := b.since + 1
 	for done := false; !done; {
 		err := b.s.db.View(func(tx *bolt.Tx) error {
@@ -162,9 +177,15 @@ func (b *Backup) writeChanges(ctx context.Context, tw *tar.Writer, blobs bool) e
 			return nil
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
+	return put, nil
+}
+
+// writeChanges writes the changes listed in put: the objects put and
+// relabelled that still exist, then deleted.txt with the others.
+func (b *Backup) writeChanges(ctx context.Context, tw *tar.Writer, put map[string]bool, blobs bool) error {
 	hashes := make([]string, 0, len(put))
 	for h := range put {
 		hashes = append(hashes, h)

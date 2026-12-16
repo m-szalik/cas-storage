@@ -98,7 +98,7 @@ func (c *CASBackend) Import(path string, b Blob, _ time.Time) error {
 	if err != nil {
 		return err
 	}
-	resp, err := c.do(http.MethodPost, "/objects", f, fi.Size(), http.Header{"Content-Type": {"application/octet-stream"}})
+	resp, err := c.do(http.MethodPut, "/objects", f, fi.Size(), http.Header{"Content-Type": {"application/octet-stream"}})
 	if err != nil {
 		return err
 	}

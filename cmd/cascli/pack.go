@@ -209,7 +209,7 @@ func readLabelsFile(p string) (map[string]string, error) {
 func writePack(w io.Writer, objects map[string]*packed) error {
 	tw := tar.NewWriter(w)
 	now := time.Now().UTC()
-	m, err := json.MarshalIndent(cas.BackupManifest{Format: cas.BackupFormat, Kind: "full", Created: now, Blobs: true}, "", "  ")
+	m, err := json.MarshalIndent(cas.BackupManifest{Format: cas.BackupFormat, Kind: "full", Created: now, Blobs: true, Objects: int64(len(objects))}, "", "  ")
 	if err != nil {
 		return err
 	}

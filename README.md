@@ -21,7 +21,7 @@ before; every route works on the key's namespace only.
 
 | Method | Path | Permission | Result |
 |---|---|---|---|
-| `POST` | `/objects` | `CREATE` | stores the request body; `201` new / `200` already present; JSON `{"hash","size","existed"}`, `Location: /objects/<hash>`; `413` over the namespace's `max_upload_size` |
+| `PUT` | `/objects` | `CREATE` | stores the request body; `201` new / `200` already present; JSON `{"hash","size","existed"}`, `Location: /objects/<hash>`; `413` over the namespace's `max_upload_size` |
 | `GET` | `/objects/{hash}` | `READ` | streams the object (Range and conditional requests supported); `404` if absent |
 | `HEAD` | `/objects/{hash}` | `READ` | existence and size |
 | `DELETE` | `/objects/{hash}?unused_before=<RFC 3339>` | `DELETE` | only with `STORAGE_ALLOW_DELETE=true`: removes the object (and its labels) unless it was put at or after that time; `200 {"size","deleted"}`, `404` if absent |
@@ -32,7 +32,8 @@ before; every route works on the key's namespace only.
 | `GET` | `/objects?label=k=v&label=k2` | `READ` | `200 {"hashes":[...]}`, sorted: objects carrying every given label (`label=k` matches any value); at least one `label` required |
 | `GET` | `/list?label=..&unused_before=..&after=<hash>&limit=1000` | `READ` | `200 {"objects":[...],"next":"<hash>"}`: a page of objects in hash order with their metadata (size, stored size, inline or file and its backend, gzip, last put, labels), all or filtered by labels and last put; pass `next` as `after` (absent on the last page); `limit` 1–10000 |
 | `GET` | `/backup?since=<token>&blobs=false` | `BACKUP` | tar stream of the namespace: full, or incremental since the token of an earlier backup (see [Backup](#backup)); `X-Backup-Token` is the next `since`; `410` for a token too old |
-| `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size, change log, last orphan collection, volume, settings, tasks (background compression, orphan collection and backups: running ones with their progress, and the last finished run of each) |
+| `POST` | `/restore?prev=<token>` | `RESTORE` | applies a backup (the tar body, no size limit) to the namespace, syncing once (see [Backup](#backup)); `200 {"manifest","objects","new","labels","deleted"}` when durable; `400` not a valid backup, `409` refused (a chain not following `prev`, deletions on a server not allowing them, labels of an absent object, a restore running) |
+| `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size, change log, last orphan collection, volume, settings, tasks (background compression, orphan collection, backups and restores: running ones with their progress, and the last finished run of each) |
 | `GET` | `/metrics` | `STATUS` | Prometheus text: the namespace's and the instance-wide metrics (all namespaces without a key on `METRICS_ADDR`) |
 | `GET` | `/healthz` | none | liveness |
 
@@ -43,7 +44,7 @@ the object.
 
 ```sh
 H='X-API-Key: dev-key-0123456789abcdef'
-curl -s -H "$H" --data-binary @report.pdf http://localhost:8080/objects
+curl -s -H "$H" -T report.pdf http://localhost:8080/objects
 curl -s -H "$H" -o report.pdf http://localhost:8080/objects/<hash>
 curl -s -H "$H" -X PUT --data-raw pdf http://localhost:8080/objects/<hash>/labels/kind
 curl -s -H "$H" 'http://localhost:8080/objects?label=kind=pdf'
@@ -100,7 +101,7 @@ mover moves the larger ones out to the default backend, in the background.
 `GET /backup` streams a tar archive of the key's namespace:
 
 1. `manifest.json`: format, namespace, kind (`full` or `incremental`), `since`,
-   `token`, creation time, `blobs`.
+   `token`, creation time, `blobs`, and optionally `objects` (about how many).
 2. `objects/<hash>`: each object's content (uncompressed).
 3. `labels/<hash>.json`: each object's labels (`{}` in an incremental backup
    when all were removed).
@@ -115,17 +116,24 @@ change and kept for 90 days (trimmed at start and daily); an older token, or
 one of another database, gets `410`: take a full backup. `blobs=false` leaves
 out the content of objects stored as files. The client keeps the tokens.
 
-`cascli restore` applies backups through the ordinary API, into any
-namespace: a full one, then its incrementals in order (it refuses an
-incremental backup that does not follow the previous one). Restored objects
-get the time of the restore as their last-put time. Each object is one
-`POST /objects` and, when it has labels, one `PUT /objects/{hash}/labels`
-(label by label on servers older than that route). `--workers` (default 4;
-`client.RestoreWorkers` in Go, default 1) applies that many entries at once:
-the server shares one commit among concurrent writes, so many small objects
-restore much faster. Objects over 4 MiB are put one at a time as they are
-read, labels wait for their object, and `deleted.txt` for everything before
-it.
+`POST /restore` (`cascli restore`, `client.Restore`) applies a backup into
+any namespace: a full one, then its incrementals in order (with `prev`, the
+token of the backup applied before, it refuses an incremental backup that
+does not follow it). The server reads the whole archive first: it writes the
+objects' files without a sync each, then flushes each file system once
+(`syncfs`; file by file on other platforms than Linux) and catalogs
+everything in a few large commits (up to 10 000 objects each). That is much
+faster than one `PUT /objects` per object, which syncs each one. Restored
+objects get the time of the restore as their last-put time; an object
+already stored only gets that, so the same backup can be applied again.
+`deleted.txt` is applied last. While it runs, the task `restore` of
+`/status` (`cascli status`) shows the objects read (of the manifest's
+`objects`, when it tells), the new ones and the bytes received; the answer
+comes when everything is durable. A restore that fails, or is cancelled by
+closing the connection, before the commits leaves nothing behind (its files
+are removed); one failing during them keeps what was committed. Either way,
+sending the backup again completes it. One restore runs at a time in a
+namespace.
 
 `cascli backup --dir <dir>` keeps the tokens itself: each run adds the next
 backup to a chain, `<dir>/<UTC time>/0000-full.tar`, `0001-inc.tar`, ...
@@ -139,7 +147,8 @@ against.
 
 On a terminal, `cascli backup` shows its progress (bytes, rate, time) on
 stderr; `cascli status` lists the backups being written, with the objects
-and bytes sent so far.
+and bytes sent so far, and the restores running, with the objects and bytes
+received.
 
 #### Backup format
 
@@ -159,10 +168,11 @@ in this order:
    | `since` | string | incremental only: the token it continues; restore checks it against the previous backup's `token` |
    | `created` | string | RFC 3339 time; informational |
    | `blobs` | bool | `false` when objects stored as files were left out (`blobs=false`); informational |
+   | `objects` | number | optional: about how many objects the backup holds; the total of the restore's progress |
 
 2. `objects/<hash>`: an object's content, uncompressed. `<hash>` is the
    lowercase hex SHA-256 of the content (64 characters); restore checks it
-   and stops with an error at the first mismatch. Mode and time of the entry are ignored.
+   and fails at the first mismatch. Mode and time of the entry are ignored.
 3. `labels/<hash>.json`: the labels of an object, a JSON object of strings,
    e.g. `{"kind":"pdf","lang":"en"}`; restore makes the object's labels
    exactly these (`{}` removes them all). It must come after its object's
@@ -172,11 +182,10 @@ in this order:
    characters of `A-Z a-z 0-9 . _ / -`, starting with a letter or digit; a
    value is 1–256 bytes of UTF-8 without NUL.
 4. `deleted.txt`, incremental only: the hashes to delete, one per line (needs
-   `DELETE` and a server allowing deletes; absent ones are skipped).
+   a server allowing deletes; absent ones are skipped).
 
-Any other entry (directories included) makes restore fail. Entries are
-applied as they are read, so a failed restore leaves the ones before it in
-place; running it again is safe.
+Any other entry (directories included) makes restore fail. A failed restore
+can be run again.
 
 With GNU tar, from a directory laid out as above (objects before labels,
 directories left out):
@@ -236,11 +245,11 @@ keys:
 1. Namespace names match `^[a-z0-9][a-z0-9_-]{0,62}$`; two namespaces may not
    share a path.
 2. Keys are unique, at least 16 characters, name an existing namespace and at
-   least one of `READ`, `CREATE`, `DELETE`, `LABEL`, `BACKUP`, `STATUS`.
+   least one of `READ`, `CREATE`, `DELETE`, `LABEL`, `BACKUP`, `RESTORE`, `STATUS`.
 3. A malformed or invalid file stops the start. A missing file, or one with no
    keys, is logged as a warning and every request gets `401`.
 4. Keys are never logged; the request log names the namespace.
-5. `max_upload_size` caps a `POST /objects` body (`413` above it), globally
+5. `max_upload_size` caps a `PUT /objects` body (`413` above it), globally
    and per namespace. It is a number of bytes or a size with a unit: `B`,
    `KB`, `MB`, `GB`, `TB` (powers of 1000) or `KiB`, `MiB`, `GiB`, `TiB`
    (powers of 1024). Default `500MB`; `0` means no limit.
@@ -352,7 +361,7 @@ page, err := c.ListObjects(ctx, cas.ListOptions{Labels: map[string]string{"kind"
 st, err := c.Status(ctx)                    // needs STATUS
 text, err := c.Metrics(ctx)                 // Prometheus text, needs STATUS
 tar, token, err := c.Backup(ctx, "", true)  // full; pass token as since for the next, incremental one
-res, err := c.Restore(ctx, tar, "", client.RestoreWorkers(8)) // previous token, or "" (refuses a broken chain)
+res, err := c.Restore(ctx, tar, "")       // applied by the server (RESTORE); previous token, or "" (refuses a broken chain)
 ```
 
 ## CLI
@@ -399,7 +408,7 @@ cascli delete "$hash" --unused-before 24h # or an RFC 3339 time
 
 token=$(cascli backup -o full.tar)                         # prints the token
 token=$(cascli backup --since "$token" -o inc-1.tar)       # incremental
-cascli restore full.tar inc-1.tar                          # into the key's namespace (--workers 4)
+cascli restore full.tar inc-1.tar                          # into the key's namespace (needs RESTORE)
 cascli backup --dir /backups/docs                          # next backup of the chain (cron)
 cascli backup --dir /backups/docs --full --keep 3          # new chain, keep 3
 cascli restore --dir /backups/docs                         # whole newest chain
