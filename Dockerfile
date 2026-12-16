@@ -1,4 +1,3 @@
-# syntax=mirror.gcr.io/docker/dockerfile:1
 # The build runs on the builder's platform and cross-compiles, so multi-arch
 # images need no emulation.
 # Docker Hub images come through mirror.gcr.io: CI runners hit its pull limits.

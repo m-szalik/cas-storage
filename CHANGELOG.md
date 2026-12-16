@@ -7,6 +7,12 @@ Helm chart are documented here. The format follows
 
 ## [Unreleased]
 
+### Fixed
+
+- Container image build: the Dockerfile uses buildkit's built-in frontend
+  instead of pulling `docker/dockerfile` (a `429` from `mirror.gcr.io` failed
+  the 0.5.0 image build until it was re-run).
+
 ## [0.5.0] - 2026-12-16
 
 ### Added
