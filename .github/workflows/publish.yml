@@ -77,4 +77,10 @@ jobs:
           owner="${GITHUB_REPOSITORY_OWNER,,}"
           helm package deploy/helm/cas-storage --version "$version" --app-version "$version" -d dist
           echo "$GHCR_TOKEN" | helm registry login ghcr.io -u "${{ github.actor }}" --password-stdin
-          helm push "dist/cas-storage-$version.tgz" "oci://ghcr.io/$owner/charts"
+          # ghcr sometimes does not see a manifest just pushed when tagging it.
+          for attempt in 1 2 3; do
+            helm push "dist/cas-storage-$version.tgz" "oci://ghcr.io/$owner/charts" && exit 0
+            echo "push attempt $attempt failed"
+            sleep $((attempt * 10))
+          done
+          exit 1
