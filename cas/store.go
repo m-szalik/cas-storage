@@ -248,6 +248,10 @@ func (s *Store) exists(hash string) bool {
 // touch sets the object's last-put time to now and reports whether it
 // exists. The caller holds hash's lock.
 func (s *Store) touch(hash string, now time.Time) (found bool, err error) {
+	// A new object needs no write here: even an empty commit costs two fsyncs.
+	if _, found, err = s.record(hash); err != nil || !found {
+		return found, err
+	}
 	err = s.db.Batch(func(tx *bolt.Tx) error {
 		r, ok, err := getRecord(tx, hash)
 		found = ok

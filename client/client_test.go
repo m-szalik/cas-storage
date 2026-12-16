@@ -5,6 +5,7 @@ import (
 	"context"
 	"io"
 	"log/slog"
+	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
@@ -114,7 +115,17 @@ func TestLabels(t *testing.T) {
 		t.Fatalf("FindByLabels(src/site) after delete = %v, %v", got, err)
 	}
 
+	if err := c.ReplaceLabels(ctx, b, map[string]string{"lang": "en"}); err != nil {
+		t.Fatal(err)
+	}
+	if labels, err := c.Labels(ctx, b); err != nil || len(labels) != 1 || labels["lang"] != "en" {
+		t.Fatalf("Labels after ReplaceLabels = %v, %v", labels, err)
+	}
+
 	missing := strings.Repeat("0", 64)
+	if err := c.ReplaceLabels(ctx, missing, nil); err == nil {
+		t.Fatal("ReplaceLabels(missing): no error")
+	}
 	if _, err := c.Labels(ctx, missing); err == nil {
 		t.Fatal("Labels(missing): no error")
 	}
@@ -194,5 +205,40 @@ func TestBackupAndRestore(t *testing.T) {
 
 	if _, _, err := src.Backup(ctx, "0123456789abcdef-0", true); err != ErrBackupExpired {
 		t.Fatalf("foreign token = %v", err)
+	}
+}
+
+// TestRestoreOnOlderServer restores labels label by label on a server
+// without PUT /objects/{hash}/labels.
+func TestRestoreOnOlderServer(t *testing.T) {
+	ctx := context.Background()
+	src := New(newServer(t).URL, WithAPIKey(testKey))
+	a, _ := src.PutObject(ctx, []byte("object a"))
+	_ = src.SetLabel(ctx, a, "kind", "a")
+	full, _, err := src.Backup(ctx, "", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, _ := io.ReadAll(full)
+	_ = full.Close()
+
+	newer := newServer(t)
+	older := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/labels") {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		newer.Config.Handler.ServeHTTP(w, r)
+	}))
+	t.Cleanup(older.Close)
+	dst := New(older.URL, WithAPIKey(testKey))
+	_, _ = dst.PutObject(ctx, []byte("object a"))
+	_ = dst.SetLabel(ctx, a, "stale", "x")
+
+	if res, err := dst.Restore(ctx, bytes.NewReader(data), ""); err != nil || res.Labels != 1 {
+		t.Fatalf("restore = %+v, %v", res, err)
+	}
+	if m, _ := dst.Labels(ctx, a); len(m) != 1 || m["kind"] != "a" {
+		t.Fatalf("labels of a = %v", m)
 	}
 }

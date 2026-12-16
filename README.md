@@ -26,6 +26,7 @@ before; every route works on the key's namespace only.
 | `HEAD` | `/objects/{hash}` | `READ` | existence and size |
 | `DELETE` | `/objects/{hash}?unused_before=<RFC 3339>` | `DELETE` | only with `STORAGE_ALLOW_DELETE=true`: removes the object (and its labels) unless it was put at or after that time; `200 {"size","deleted"}`, `404` if absent |
 | `GET` | `/objects/{hash}/labels` | `READ` | `200 {"key":"value",...}` (`{}` when none); `404` if absent |
+| `PUT` | `/objects/{hash}/labels` | `LABEL` | replaces all the labels with the JSON body `{"key":"value",...}` (`{}` removes them) in one commit; `204`; `404` if absent |
 | `PUT` | `/objects/{hash}/labels/{key}` | `LABEL` | sets the label; the body is the value (raw text); `204`; `404` if absent |
 | `DELETE` | `/objects/{hash}/labels/{key}` | `LABEL` | removes the label; `204` (also when it was not set); `404` if absent |
 | `GET` | `/objects?label=k=v&label=k2` | `READ` | `200 {"hashes":[...]}`, sorted: objects carrying every given label (`label=k` matches any value); at least one `label` required |
@@ -105,6 +106,8 @@ mover moves the larger ones out to the default backend, in the background.
    when all were removed).
 4. `deleted.txt` (incremental only): the hashes deleted since `since`.
 
+See [Backup format](#backup-format) for the exact layout.
+
 A full backup holds every object; an incremental one (`?since=<token>`) what
 was put, relabelled or deleted since the backup with that token. It reads the
 change log, a bucket of `store.db` written in the same transaction as each
@@ -115,7 +118,9 @@ out the content of objects stored as files. The client keeps the tokens.
 `cascli restore` applies backups through the ordinary API, into any
 namespace: a full one, then its incrementals in order (it refuses an
 incremental backup that does not follow the previous one). Restored objects
-get the time of the restore as their last-put time.
+get the time of the restore as their last-put time. Each object is one
+`POST /objects` and, when it has labels, one `PUT /objects/{hash}/labels`
+(label by label on servers older than that route).
 
 `cascli backup --dir <dir>` keeps the tokens itself: each run adds the next
 backup to a chain, `<dir>/<UTC time>/0000-full.tar`, `0001-inc.tar`, ...
@@ -130,6 +135,59 @@ against.
 On a terminal, `cascli backup` shows its progress (bytes, rate, time) on
 stderr; `cascli status` lists the backups being written, with the objects
 and bytes sent so far.
+
+#### Backup format
+
+A backup is a plain (uncompressed) tar archive (ustar, PAX or GNU); any tool
+that writes one can make a backup, e.g. to feed a server with existing
+files. Entry names are exact: no `./` prefix, no directory entries. Entries,
+in this order:
+
+1. `manifest.json`, first and once: a JSON object.
+
+   | Field | Type | Meaning |
+   |---|---|---|
+   | `format` | number | `1`; restore refuses any other |
+   | `kind` | string | `full` or `incremental` |
+   | `namespace` | string | where it was taken; informational (restore goes into the key's namespace), may be `""` |
+   | `token` | string | pass as `since` for the next incremental backup; `""` when none can follow (e.g. `cascli pack`) |
+   | `since` | string | incremental only: the token it continues; restore checks it against the previous backup's `token` |
+   | `created` | string | RFC 3339 time; informational |
+   | `blobs` | bool | `false` when objects stored as files were left out (`blobs=false`); informational |
+
+2. `objects/<hash>`: an object's content, uncompressed. `<hash>` is the
+   lowercase hex SHA-256 of the content (64 characters); restore checks it
+   and stops with an error at the first mismatch. Mode and time of the entry are ignored.
+3. `labels/<hash>.json`: the labels of an object, a JSON object of strings,
+   e.g. `{"kind":"pdf","lang":"en"}`; restore makes the object's labels
+   exactly these (`{}` removes them all). It must come after its object's
+   `objects/<hash>` entry (or the object must already be on the server), so
+   write each object's labels right after it. A full backup leaves out
+   objects without labels. Label rules: at most 64 per object; a key is 1–63
+   characters of `A-Z a-z 0-9 . _ / -`, starting with a letter or digit; a
+   value is 1–256 bytes of UTF-8 without NUL.
+4. `deleted.txt`, incremental only: the hashes to delete, one per line (needs
+   `DELETE` and a server allowing deletes; absent ones are skipped).
+
+Any other entry (directories included) makes restore fail. Entries are
+applied as they are read, so a failed restore leaves the ones before it in
+place; running it again is safe.
+
+With GNU tar, from a directory laid out as above (objects before labels,
+directories left out):
+
+```sh
+cd seed && { echo manifest.json; find objects labels -type f; } | tar -cf ../seed.tar --no-recursion -T -
+```
+
+`cascli pack <file|dir>... -o seed.tar` builds a full backup from files on
+disk, without a server: every regular file is an object (identical files one
+object; symbolic links inside directories are skipped), and
+`<file>.labels.json`, a JSON object of strings next to a file, holds its
+labels (the labels files themselves are not packed; one without its file is
+an error, as are conflicting labels of identical files). `cascli restore
+seed.tar` then loads it into the key's namespace. Its token is `""`, so no
+incremental backup continues it.
 
 ### Compression
 
@@ -282,6 +340,7 @@ size, deleted, err := c.DeleteObject(ctx, hash, time.Now().Add(-24*time.Hour))
 err = c.SetLabel(ctx, hash, "kind", "pdf")
 labels, err := c.Labels(ctx, hash)        // map[kind:pdf]
 err = c.DeleteLabel(ctx, hash, "kind")
+err = c.ReplaceLabels(ctx, hash, map[string]string{"kind": "pdf"}) // exactly these, one request
 hashes, err := c.FindByLabels(ctx, map[string]string{"kind": "pdf", "source": ""}) // "" = any value
 page, err := c.ListObjects(ctx, cas.ListOptions{Labels: map[string]string{"kind": "pdf"}}) // + page.Next as After
 
@@ -339,6 +398,8 @@ cascli restore full.tar inc-1.tar                          # into the key's name
 cascli backup --dir /backups/docs                          # next backup of the chain (cron)
 cascli backup --dir /backups/docs --full --keep 3          # new chain, keep 3
 cascli restore --dir /backups/docs                         # whole newest chain
+cascli pack ./docs -o seed.tar                             # backup from files (+ <file>.labels.json), no server
+cascli restore seed.tar                                    # feed the server with it
 cascli status                                              # or --json; includes running tasks
 cascli metrics                                             # tables; --raw: Prometheus text
 ```

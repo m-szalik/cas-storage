@@ -396,8 +396,12 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 				}
 				m := res.Manifest
 				prev = m.Token
+				of := m.Namespace
+				if of == "" {
+					of = "packed files" // cascli pack
+				}
 				if _, err := fmt.Fprintf(cmd.OutOrStdout(), "%s: %s backup of %s: %d objects, %d label sets, %d deleted\n",
-					name, m.Kind, m.Namespace, res.Objects, res.Labels, res.Deleted); err != nil {
+					name, m.Kind, of, res.Objects, res.Labels, res.Deleted); err != nil {
 					return err
 				}
 			}
@@ -448,7 +452,7 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 	}
 	metrics.Flags().BoolVar(&metricsRaw, "raw", false, "print the Prometheus text format")
 
-	root.AddCommand(put, get, exists, del, labels, label, find, backup, restore, status, metrics, newConfigCmd(getenv))
+	root.AddCommand(put, get, exists, del, labels, label, find, backup, restore, newPackCmd(), status, metrics, newConfigCmd(getenv))
 	return root
 }
 

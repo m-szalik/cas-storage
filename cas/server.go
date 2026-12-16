@@ -14,8 +14,12 @@ import (
 	"github.com/m-szalik/goutils"
 )
 
-// maxLabelBody caps the body of PUT /objects/{hash}/labels/{key}.
-const maxLabelBody = 4 << 10
+// maxLabelBody caps the body of PUT /objects/{hash}/labels/{key}, and
+// maxLabelsBody that of PUT /objects/{hash}/labels.
+const (
+	maxLabelBody  = 4 << 10
+	maxLabelsBody = 64 << 10
+)
 
 // PutResult is the JSON returned when an object is stored.
 type PutResult struct {
@@ -54,6 +58,8 @@ func storeOf(r *http.Request) *Store { return accessOf(r).store }
 //	                        remove it unless put since then (allowDelete only):
 //	                        200 {size,deleted}, 404 if absent
 //	GET    /objects/{hash}/labels       {key:value,...}, 404 if absent     READ
+//	PUT    /objects/{hash}/labels       body = {key:value,...}: replaces   LABEL
+//	                                    all labels in one commit, 204
 //	PUT    /objects/{hash}/labels/{key} body = value, 204                  LABEL
 //	DELETE /objects/{hash}/labels/{key} 204 (idempotent)                   LABEL
 //	GET    /objects?label=k=v&label=k2  {hashes:[...]}, all must match     READ
@@ -170,6 +176,29 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 			labels = map[string]string{}
 		}
 		writeJSON(w, labels)
+	})
+
+	handle("PUT /objects/{hash}/labels", PermLabel, func(w http.ResponseWriter, r *http.Request) {
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxLabelsBody))
+		if err != nil {
+			var tooLarge *http.MaxBytesError
+			if errors.As(err, &tooLarge) {
+				http.Error(w, "labels too large", http.StatusRequestEntityTooLarge)
+				return
+			}
+			http.Error(w, "read body failed", http.StatusBadRequest)
+			return
+		}
+		var labels map[string]string
+		if err := json.Unmarshal(body, &labels); err != nil {
+			http.Error(w, "body must be a JSON object of string labels", http.StatusBadRequest)
+			return
+		}
+		err = storeOf(r).ReplaceLabels(r.PathValue("hash"), labels)
+		if labelError(w, r, log, "replace labels", err) {
+			return
+		}
+		w.WriteHeader(http.StatusNoContent)
 	})
 
 	handle("PUT /objects/{hash}/labels/{key...}", PermLabel, func(w http.ResponseWriter, r *http.Request) {

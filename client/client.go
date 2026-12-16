@@ -241,6 +241,39 @@ func (c *Client) DeleteLabel(ctx context.Context, hash, key string) error {
 	return c.label(ctx, http.MethodDelete, hash, key, nil)
 }
 
+// errNoReplaceLabels is a server without PUT /objects/{hash}/labels.
+var errNoReplaceLabels = errors.New("storage: server cannot replace labels at once")
+
+// ReplaceLabels makes the labels of the object under hash exactly labels
+// (none removes them all), in one request and one commit on the server.
+func (c *Client) ReplaceLabels(ctx context.Context, hash string, labels map[string]string) error {
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	body, err := json.Marshal(labels)
+	if err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPut, c.base+"/objects/"+hash+"/labels", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := c.do(req)
+	if err != nil {
+		return err
+	}
+	defer goutils.CloseQuietly(resp.Body)
+	switch resp.StatusCode {
+	case http.StatusNoContent:
+		return nil
+	case http.StatusMethodNotAllowed:
+		return errNoReplaceLabels
+	default:
+		return fmt.Errorf("storage: replace labels on %s: %s", hash, resp.Status)
+	}
+}
+
 // label sends a PUT or DELETE to /objects/{hash}/labels/{key}.
 func (c *Client) label(ctx context.Context, method, hash, key string, body io.Reader) error {
 	u := c.base + "/objects/" + hash + "/labels/" + url.PathEscape(key)
@@ -461,8 +494,13 @@ func (c *Client) Restore(ctx context.Context, r io.Reader, prevToken string) (Re
 	}
 }
 
-// replaceLabels makes the object's labels exactly want.
+// replaceLabels makes the object's labels exactly want: in one request, or
+// label by label on a server without PUT /objects/{hash}/labels.
 func (c *Client) replaceLabels(ctx context.Context, hash string, want map[string]string) error {
+	err := c.ReplaceLabels(ctx, hash, want)
+	if !errors.Is(err, errNoReplaceLabels) {
+		return err
+	}
 	have, err := c.Labels(ctx, hash)
 	if err != nil {
 		return err

@@ -366,3 +366,56 @@ func TestProgress(t *testing.T) {
 		t.Fatalf("progress printed %q", w.String())
 	}
 }
+
+func TestCLIPack(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) {
+		t.Helper()
+		p := filepath.Join(dir, name)
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a.txt", "same")
+	write("a.txt.labels.json", `{"kind":"txt"}`)
+	write("sub/copy.txt", "same")
+	write("sub/copy.txt.labels.json", `{"src":"copy"}`)
+	write("sub/b.bin", "other")
+	if err := os.Symlink(filepath.Join(dir, "a.txt"), filepath.Join(dir, "link")); err != nil {
+		t.Fatal(err)
+	}
+	out := filepath.Join(dir, "seed.tar") // inside the packed directory: left out
+	// pack needs no server.
+	mustRun(t, "http://127.0.0.1:1", "", "pack", dir, "-o", out)
+	mustRun(t, "http://127.0.0.1:1", "", "pack", dir, "-o", out) // again, over the first
+
+	srv := testServer(t)
+	got := mustRun(t, srv, "", "restore", out)
+	if !strings.Contains(got, "full backup of packed files: 2 objects, 1 label sets, 0 deleted") {
+		t.Fatalf("restore printed %q", got)
+	}
+	same := strings.TrimSpace(mustRun(t, srv, "same", "put", "-"))
+	if got := mustRun(t, srv, "", "labels", same); got != "kind=txt\nsrc=copy\n" {
+		t.Fatalf("labels = %q", got)
+	}
+
+	for name, files := range map[string]map[string]string{
+		"orphan labels":   {"x.labels.json": `{"k":"v"}`},
+		"invalid label":   {"x": "x", "x.labels.json": `{"-bad":"v"}`},
+		"not strings":     {"x": "x", "x.labels.json": `{"k":1}`},
+		"labels conflict": {"x": "x", "x.labels.json": `{"k":"1"}`, "y": "x", "y.labels.json": `{"k":"2"}`},
+	} {
+		d := t.TempDir()
+		for n, c := range files {
+			if err := os.WriteFile(filepath.Join(d, n), []byte(c), 0o644); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if _, err := run(t, "", "", "pack", d, "-o", filepath.Join(t.TempDir(), "x.tar")); err == nil {
+			t.Errorf("%s: packed", name)
+		}
+	}
+}

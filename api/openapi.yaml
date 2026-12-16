@@ -333,6 +333,39 @@ paths:
           $ref: "#/components/responses/NotFound"
         "500":
           $ref: "#/components/responses/InternalError"
+    put:
+      tags: [labels]
+      operationId: replaceLabels
+      summary: Replace all labels
+      description: |
+        Makes the object's labels exactly the body, in one commit: labels
+        not in it are removed (`{}` removes all). Permission `LABEL`. Used
+        by restore; cheaper than one request per label.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/Labels"
+      responses:
+        "204":
+          description: Replaced.
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "413":
+          description: The body is over 64 KiB.
+          content:
+            text/plain:
+              schema:
+                type: string
+        "500":
+          $ref: "#/components/responses/InternalError"
 
   /objects/{hash}/labels/{key}:
     parameters:

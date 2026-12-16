@@ -39,6 +39,7 @@ func TestOpenAPIMatchesHandler(t *testing.T) {
 		"GET /objects/{hash}":                 {"/objects/" + hash, ""},
 		"HEAD /objects/{hash}":                {"/objects/" + hash, ""},
 		"GET /objects/{hash}/labels":          {"/objects/" + hash + "/labels", ""},
+		"PUT /objects/{hash}/labels":          {"/objects/" + hash + "/labels", `{"kind":"pdf"}`},
 		"PUT /objects/{hash}/labels/{key}":    {"/objects/" + hash + "/labels/kind", "pdf"},
 		"DELETE /objects/{hash}/labels/{key}": {"/objects/" + hash + "/labels/kind", ""},
 		"DELETE /objects/{hash}":              {"/objects/" + hash + "?unused_before=2000-01-01T00:00:00Z", ""},

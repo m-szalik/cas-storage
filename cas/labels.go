@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -47,7 +48,8 @@ func validLabelValue(v string) bool {
 	return len(v) > 0 && len(v) <= maxLabelValue && utf8.ValidString(v) && !strings.ContainsRune(v, 0)
 }
 
-func checkLabels(m map[string]string) error {
+// CheckLabels reports whether m is a valid set of labels for one object.
+func CheckLabels(m map[string]string) error {
 	if len(m) > maxLabels {
 		return fmt.Errorf("%w: more than %d labels", ErrInvalidLabel, maxLabels)
 	}
@@ -105,7 +107,7 @@ func (s *Store) importLabelFiles(dir string) error {
 				return err
 			}
 			var m map[string]string
-			if json.Unmarshal(b, &m) != nil || checkLabels(m) != nil {
+			if json.Unmarshal(b, &m) != nil || CheckLabels(m) != nil {
 				return nil
 			}
 			return putLabels(tx, hash, m)
@@ -211,6 +213,25 @@ func (s *Store) DeleteLabel(hash, key string) error {
 	})
 }
 
+// ReplaceLabels makes the object's labels exactly want (none removes them
+// all), in one commit.
+func (s *Store) ReplaceLabels(hash string, want map[string]string) error {
+	if !ValidHash(hash) {
+		return ErrNotFound
+	}
+	if err := CheckLabels(want); err != nil {
+		return err
+	}
+	return s.updateLabels(hash, func(m map[string]string) bool {
+		if maps.Equal(m, want) {
+			return false
+		}
+		clear(m)
+		maps.Copy(m, want)
+		return true
+	})
+}
+
 // updateLabels applies change to the labels of an existing object, under its
 // lock (so it cannot race a Delete), and stores them when change reports a
 // difference. Concurrent updates share one bbolt commit (Batch); change may
@@ -230,7 +251,7 @@ func (s *Store) updateLabels(hash string, change func(map[string]string) bool) e
 		if !change(m) {
 			return nil
 		}
-		if err := checkLabels(m); err != nil {
+		if err := CheckLabels(m); err != nil {
 			return err
 		}
 		if err := putLabels(tx, hash, m); err != nil {

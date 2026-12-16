@@ -74,6 +74,38 @@ func TestLabelsCRUD(t *testing.T) {
 	}
 }
 
+func TestReplaceLabels(t *testing.T) {
+	s, _ := Open(t.TempDir())
+	h := putString(t, s, "replaced")
+	_ = s.SetLabel(h, "old", "x")
+	_ = s.SetLabel(h, "kind", "txt")
+	want := map[string]string{"kind": "pdf", "lang": "en"}
+	if err := s.ReplaceLabels(h, want); err != nil {
+		t.Fatal(err)
+	}
+	if m, _ := s.Labels(h); !reflect.DeepEqual(m, want) {
+		t.Fatalf("labels = %v, want %v", m, want)
+	}
+	if got, _ := s.FindByLabels(map[string]string{"old": ""}); len(got) != 0 {
+		t.Fatalf("old label still indexed: %v", got)
+	}
+	if got, _ := s.FindByLabels(map[string]string{"kind": "pdf"}); len(got) != 1 {
+		t.Fatalf("kind=pdf = %v", got)
+	}
+	if err := s.ReplaceLabels(h, nil); err != nil {
+		t.Fatal(err)
+	}
+	if hasLabelRow(t, s, h) {
+		t.Fatal("label row still there")
+	}
+	if err := s.ReplaceLabels(h, map[string]string{"-bad": "v"}); !errors.Is(err, ErrInvalidLabel) {
+		t.Fatalf("invalid key = %v", err)
+	}
+	if err := s.ReplaceLabels(strings.Repeat("0", 64), want); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing object = %v", err)
+	}
+}
+
 func TestLabelsValidation(t *testing.T) {
 	s, _ := Open(t.TempDir())
 	h := putString(t, s, "validated")
