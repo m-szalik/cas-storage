@@ -54,7 +54,7 @@ type Config struct {
 
 // BackendConfig describes a backend.
 type BackendConfig struct {
-	Type string `yaml:"type"` // fs
+	Type string `yaml:"type"` // fs, s3
 	// Path (fs) is a directory, e.g. a volume on another disk; namespace ns
 	// keeps its files in <path>/<ns>.
 	Path string `yaml:"path"`
@@ -63,7 +63,28 @@ type BackendConfig struct {
 	MinFree *ByteSize `yaml:"min_free"`
 	// Drain: no object goes there any more; the mover moves them away.
 	Drain bool `yaml:"drain"`
+
+	// S3 (AWS, MinIO, Ceph...): namespace ns keeps its blobs under
+	// <prefix><ns>/ in Bucket. The keys come from environment variables.
+	Endpoint     string `yaml:"endpoint"` // default https://s3.<region>.amazonaws.com
+	Region       string `yaml:"region"`   // default us-east-1
+	Bucket       string `yaml:"bucket"`
+	Prefix       string `yaml:"prefix"`
+	PathStyle    bool   `yaml:"path_style"` // bucket in the path (MinIO, Ceph)
+	AccessKeyEnv string `yaml:"access_key_env"`
+	SecretKeyEnv string `yaml:"secret_key_env"`
 }
+
+// s3Base answers the S3 prefix, ending with "/" unless empty.
+func (bc BackendConfig) s3Base() string {
+	if bc.Prefix != "" && !strings.HasSuffix(bc.Prefix, "/") {
+		return bc.Prefix + "/"
+	}
+	return bc.Prefix
+}
+
+// s3Prefix answers the key prefix of namespace ns on an S3 backend.
+func (bc BackendConfig) s3Prefix(ns string) string { return bc.s3Base() + ns + "/" }
 
 // MoverConfig tunes the background moving of objects between backends.
 type MoverConfig struct {
@@ -229,6 +250,22 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 					return nil, fmt.Errorf("backends %s and %s overlap", name, other)
 				}
 			}
+		case "s3":
+			if bc.Bucket == "" || bc.AccessKeyEnv == "" || bc.SecretKeyEnv == "" {
+				return nil, fmt.Errorf("backend %s: bucket, access_key_env and secret_key_env required", name)
+			}
+			for _, env := range []string{bc.AccessKeyEnv, bc.SecretKeyEnv} {
+				if os.Getenv(env) == "" {
+					return nil, fmt.Errorf("backend %s: environment variable %s is not set", name, env)
+				}
+			}
+			// A backend walks its prefix for orphans: two may not share keys.
+			for other, oc := range c.Backends {
+				if other != name && oc.Type == "s3" && oc.Endpoint == bc.Endpoint && oc.Bucket == bc.Bucket &&
+					(strings.HasPrefix(oc.s3Base(), bc.s3Base()) || strings.HasPrefix(bc.s3Base(), oc.s3Base())) {
+					return nil, fmt.Errorf("backends %s and %s overlap in bucket %s", name, other, bc.Bucket)
+				}
+			}
 		default:
 			return nil, fmt.Errorf("backend %s: unknown type %q", name, bc.Type)
 		}
@@ -318,6 +355,14 @@ func (c Config) setBackends(s *Store, name string, ns NamespaceConfig) error {
 			if bc.MinFree != nil {
 				sp.MinFree = int64(*bc.MinFree)
 			}
+		case "s3":
+			s3b, err := NewS3Backend(S3Config{Endpoint: bc.Endpoint, Region: bc.Region, Bucket: bc.Bucket,
+				Prefix: bc.s3Prefix(name), PathStyle: bc.PathStyle,
+				AccessKey: os.Getenv(bc.AccessKeyEnv), SecretKey: os.Getenv(bc.SecretKeyEnv)})
+			if err != nil {
+				return fmt.Errorf("backend %s: %w", bname, err)
+			}
+			sp.Backend = s3b
 		}
 		specs = append(specs, sp)
 	}

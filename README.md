@@ -194,6 +194,15 @@ rules move objects between them by their labels, in the background.
 backends:
   archive: {type: fs, path: /mnt/archive}               # files of namespace ns in /mnt/archive/ns
   old:     {type: fs, path: /mnt/old, drain: true}      # being emptied
+  cold:                                                 # S3, MinIO, Ceph: keys <prefix>/<ns>/ab/cd/<hash>
+    type: s3
+    endpoint: https://minio.example:9000                # default https://s3.<region>.amazonaws.com
+    region: us-east-1                                   # default
+    bucket: cas
+    prefix: prod
+    path_style: true                                    # bucket in the path (MinIO, Ceph)
+    access_key_env: S3_ACCESS_KEY                       # names of environment variables
+    secret_key_env: S3_SECRET_KEY
 default_backend: local      # where new objects go (default local: <root>/objects)
 mover:
   rate_limit: 50MiB         # bytes per second the mover copies, all namespaces (default; 0 = no limit)
@@ -233,7 +242,12 @@ namespaces:
 6. Backends get an id in `store.db`, so renaming one means moving its objects
    (drain the old name); reordering does not matter. A backend may not
    overlap a namespace's root or another backend.
-7. `cascli status` shows the files, bytes and free space per backend; the
+7. S3: requests are signed with Signature V4 (no SDK); one PUT per object,
+   so an object above 5 GiB cannot go to S3 (the mover skips it, counted as
+   `failed`). A blob's last-put time is kept in its metadata. Reads use
+   `Range` requests, so `Range` reads of an object on S3 fetch only what they
+   need. Two S3 backends may not overlap in one bucket.
+8. `cascli status` shows the files, bytes and free space per backend; the
    metrics `cas_backend_objects`, `cas_backend_stored_bytes` and
    `cas_backend_volume_bytes` too.
 
