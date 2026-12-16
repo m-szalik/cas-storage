@@ -203,6 +203,12 @@ backends:
     path_style: true                                    # bucket in the path (MinIO, Ceph)
     access_key_env: S3_ACCESS_KEY                       # names of environment variables
     secret_key_env: S3_SECRET_KEY
+  remote:                                               # another cas-storage server
+    type: cas
+    url: https://cas2.example:8080
+    api_key_env: REMOTE_CAS_KEY                         # READ, CREATE, DELETE there; deletes allowed there
+    namespace: docs                                     # the one local namespace using it
+    # ca_file: /etc/cas2/ca.pem                         # or insecure_skip_tls_verify: true
 default_backend: local      # where new objects go (default local: <root>/objects)
 mover:
   rate_limit: 50MiB         # bytes per second the mover copies, all namespaces (default; 0 = no limit)
@@ -247,7 +253,14 @@ namespaces:
    `failed`). A blob's last-put time is kept in its metadata. Reads use
    `Range` requests, so `Range` reads of an object on S3 fetch only what they
    need. Two S3 backends may not overlap in one bucket.
-8. `cascli status` shows the files, bytes and free space per backend; the
+8. `cas`: the objects go through the other server's API, plain (that server
+   names an object by the hash of its bytes; it may compress them itself).
+   Its namespace must serve this backend only: the orphan collection removes
+   what has no record here. It must allow deletes, or objects cannot move off
+   it. Only the `namespace` given uses it.
+9. Keys (S3, cas) come from environment variables; in Helm, set them with
+   `extraEnv` from a Secret (`valueFrom.secretKeyRef`).
+10. `cascli status` shows the files, bytes and free space per backend; the
    metrics `cas_backend_objects`, `cas_backend_stored_bytes` and
    `cas_backend_volume_bytes` too.
 

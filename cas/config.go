@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
 	"fmt"
 	"io"
@@ -54,7 +56,7 @@ type Config struct {
 
 // BackendConfig describes a backend.
 type BackendConfig struct {
-	Type string `yaml:"type"` // fs, s3
+	Type string `yaml:"type"` // fs, s3, cas
 	// Path (fs) is a directory, e.g. a volume on another disk; namespace ns
 	// keeps its files in <path>/<ns>.
 	Path string `yaml:"path"`
@@ -73,6 +75,16 @@ type BackendConfig struct {
 	PathStyle    bool   `yaml:"path_style"` // bucket in the path (MinIO, Ceph)
 	AccessKeyEnv string `yaml:"access_key_env"`
 	SecretKeyEnv string `yaml:"secret_key_env"`
+
+	// cas (another cas-storage server): its URL and the environment variable
+	// with an API key of its namespace (READ, CREATE, DELETE; the server must
+	// allow deletes). That namespace serves only Namespace, the one local
+	// namespace that may use this backend.
+	URL                   string `yaml:"url"`
+	APIKeyEnv             string `yaml:"api_key_env"`
+	Namespace             string `yaml:"namespace"`
+	CAFile                string `yaml:"ca_file"`
+	InsecureSkipTLSVerify bool   `yaml:"insecure_skip_tls_verify"`
 }
 
 // s3Base answers the S3 prefix, ending with "/" unless empty.
@@ -266,6 +278,16 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 					return nil, fmt.Errorf("backends %s and %s overlap in bucket %s", name, other, bc.Bucket)
 				}
 			}
+		case "cas":
+			if bc.URL == "" || bc.APIKeyEnv == "" {
+				return nil, fmt.Errorf("backend %s: url and api_key_env required", name)
+			}
+			if os.Getenv(bc.APIKeyEnv) == "" {
+				return nil, fmt.Errorf("backend %s: environment variable %s is not set", name, bc.APIKeyEnv)
+			}
+			if _, ok := roots[bc.Namespace]; !ok {
+				return nil, fmt.Errorf("backend %s: namespace %q (the one using it) is not configured", name, bc.Namespace)
+			}
 		default:
 			return nil, fmt.Errorf("backend %s: unknown type %q", name, bc.Type)
 		}
@@ -344,6 +366,9 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 func (c Config) setBackends(s *Store, name string, ns NamespaceConfig) error {
 	var specs []BackendSpec
 	for bname, bc := range c.Backends {
+		if bc.Type == "cas" && bc.Namespace != name {
+			continue // a remote namespace serves one namespace only
+		}
 		sp := BackendSpec{Name: bname, Type: bc.Type, Drain: bc.Drain}
 		switch bc.Type {
 		case "fs":
@@ -363,6 +388,16 @@ func (c Config) setBackends(s *Store, name string, ns NamespaceConfig) error {
 				return fmt.Errorf("backend %s: %w", bname, err)
 			}
 			sp.Backend = s3b
+		case "cas":
+			tlsCfg, err := backendTLS(bc.CAFile, bc.InsecureSkipTLSVerify)
+			if err != nil {
+				return fmt.Errorf("backend %s: %w", bname, err)
+			}
+			cb, err := NewCASBackend(CASConfig{URL: bc.URL, APIKey: os.Getenv(bc.APIKeyEnv), TLS: tlsCfg})
+			if err != nil {
+				return fmt.Errorf("backend %s: %w", bname, err)
+			}
+			sp.Backend = cb
 		}
 		specs = append(specs, sp)
 	}
@@ -375,6 +410,27 @@ func (c Config) setBackends(s *Store, name string, ns NamespaceConfig) error {
 		rules[i] = Rule{Labels: r.Labels, Backend: r.Backend}
 	}
 	return s.SetBackends(specs, def, rules)
+}
+
+// backendTLS answers the TLS config of a remote backend: the CA file's
+// certificates trusted (nil: the system's), or no verification.
+func backendTLS(caFile string, insecure bool) (*tls.Config, error) {
+	if caFile == "" && !insecure {
+		return nil, nil
+	}
+	cfg := &tls.Config{InsecureSkipVerify: insecure} // #nosec G402 -- asked for, e.g. a port-forward
+	if caFile != "" {
+		pem, err := os.ReadFile(caFile)
+		if err != nil {
+			return nil, err
+		}
+		pool := x509.NewCertPool()
+		if !pool.AppendCertsFromPEM(pem) {
+			return nil, fmt.Errorf("no certificate in %s", caFile)
+		}
+		cfg.RootCAs = pool
+	}
+	return cfg, nil
 }
 
 // within reports whether path is dir or inside it.
