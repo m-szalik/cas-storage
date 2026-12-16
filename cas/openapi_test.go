@@ -35,6 +35,7 @@ func TestOpenAPIMatchesHandler(t *testing.T) {
 	requests := map[string]struct{ target, body string }{
 		"POST /objects":                       {"/objects", "content"},
 		"GET /objects":                        {"/objects?label=kind=pdf", ""},
+		"GET /list":                           {"/list", ""},
 		"GET /objects/{hash}":                 {"/objects/" + hash, ""},
 		"HEAD /objects/{hash}":                {"/objects/" + hash, ""},
 		"GET /objects/{hash}/labels":          {"/objects/" + hash + "/labels", ""},

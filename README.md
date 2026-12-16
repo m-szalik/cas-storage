@@ -29,6 +29,7 @@ before; every route works on the key's namespace only.
 | `PUT` | `/objects/{hash}/labels/{key}` | `LABEL` | sets the label; the body is the value (raw text); `204`; `404` if absent |
 | `DELETE` | `/objects/{hash}/labels/{key}` | `LABEL` | removes the label; `204` (also when it was not set); `404` if absent |
 | `GET` | `/objects?label=k=v&label=k2` | `READ` | `200 {"hashes":[...]}`, sorted: objects carrying every given label (`label=k` matches any value); at least one `label` required |
+| `GET` | `/list?label=..&unused_before=..&after=<hash>&limit=1000` | `READ` | `200 {"objects":[...],"next":"<hash>"}`: a page of objects in hash order with their metadata (size, stored size, inline or file, gzip, last put, labels), all or filtered by labels and last put; pass `next` as `after` (absent on the last page); `limit` 1–10000 |
 | `GET` | `/backup?since=<token>&blobs=false` | `BACKUP` | tar stream of the namespace: full, or incremental since the token of an earlier backup (see [Backup](#backup)); `X-Backup-Token` is the next `since`; `410` for a token too old |
 | `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size, change log, last orphan collection, volume, settings, tasks (background compression, orphan collection and backups: running ones with their progress, and the last finished run of each) |
 | `GET` | `/metrics` | `STATUS` | Prometheus text: the namespace's and the instance-wide metrics (all namespaces without a key on `METRICS_ADDR`) |
@@ -203,6 +204,7 @@ err = c.SetLabel(ctx, hash, "kind", "pdf")
 labels, err := c.Labels(ctx, hash)        // map[kind:pdf]
 err = c.DeleteLabel(ctx, hash, "kind")
 hashes, err := c.FindByLabels(ctx, map[string]string{"kind": "pdf", "source": ""}) // "" = any value
+page, err := c.ListObjects(ctx, cas.ListOptions{Labels: map[string]string{"kind": "pdf"}}) // + page.Next as After
 
 st, err := c.Status(ctx)                    // needs STATUS
 text, err := c.Metrics(ctx)                 // Prometheus text, needs STATUS
@@ -246,7 +248,10 @@ cascli exists "$hash"                     # exit 0 present, 1 absent
 cascli labels "$hash"                     # key=value lines
 cascli label set "$hash" lang=en src=ted
 cascli label delete "$hash" src
-cascli find kind=pdf year                 # hashes; a bare key matches any value
+cascli find                               # every object with its metadata (table)
+cascli find kind=pdf year                 # those with both labels; a bare key matches any value
+cascli find --unused-before 720h -q       # hashes of objects not put for 30 days
+cascli find --json | jq .                 # JSON lines
 cascli delete "$hash" --unused-before 24h # or an RFC 3339 time
 
 token=$(cascli backup -o full.tar)                         # prints the token

@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
@@ -99,11 +100,28 @@ func TestCLI(t *testing.T) {
 	if got := mustRun(t, url, "", "labels", hash); got != "kind=txt\nlang=en\n" {
 		t.Fatalf("labels = %q", got)
 	}
-	if got := mustRun(t, url, "", "find", "kind=txt", "lang"); got != hash+"\n" {
-		t.Fatalf("find = %q", got)
+	if got := mustRun(t, url, "", "find", "kind=txt", "lang", "-q"); got != hash+"\n" {
+		t.Fatalf("find -q = %q", got)
 	}
-	if got := mustRun(t, url, "", "find", "kind=pdf"); got != "" {
+	if got := mustRun(t, url, "", "find", "kind=pdf", "-q"); got != "" {
 		t.Fatalf("find(no match) = %q", got)
+	}
+	other := strings.TrimSpace(mustRun(t, url, "other", "put", "-"))
+	table := strings.Split(strings.TrimSpace(mustRun(t, url, "", "find")), "\n")
+	if len(table) != 3 || !strings.HasPrefix(table[0], "HASH ") ||
+		!strings.Contains(table[0], "LAST PUT") || !strings.Contains(strings.Join(table, "\n"), "kind=txt,lang=en") {
+		t.Fatalf("find table:\n%s", strings.Join(table, "\n"))
+	}
+	var e cas.ObjectEntry
+	if err := json.Unmarshal([]byte(mustRun(t, url, "", "find", "--json", "kind=txt")), &e); err != nil ||
+		e.Hash != hash || e.Storage != "inline" || e.Labels["lang"] != "en" {
+		t.Fatalf("find --json = %+v, %v", e, err)
+	}
+	if got := mustRun(t, url, "", "find", "-q", "--unused-before", time.Now().Add(time.Hour).UTC().Format(time.RFC3339)); !strings.Contains(got, other) {
+		t.Fatalf("find --unused-before in the future = %q", got)
+	}
+	if got := mustRun(t, url, "", "find", "-q", "--unused-before", "1h"); got != "" {
+		t.Fatalf("find --unused-before 1h = %q", got)
 	}
 
 	if got := mustRun(t, url, "", "delete", hash, "--unused-before", "1h"); !strings.HasPrefix(got, "kept") {
@@ -210,6 +228,7 @@ func TestCLIErrors(t *testing.T) {
 		{"put", "-", "-l", "novalue"},
 		{"label", "set", strings.Repeat("0", 64), "k"},
 		{"find", "k=v", "k=w"},
+		{"find", "--json", "-q"},
 		{"delete", strings.Repeat("0", 64), "--unused-before", "yesterday"},
 		{"delete", strings.Repeat("0", 64)},
 	} {

@@ -23,6 +23,7 @@ import (
 	"github.com/m-szalik/goutils"
 	"github.com/spf13/cobra"
 
+	"github.com/m-szalik/cas-storage/cas"
 	"github.com/m-szalik/cas-storage/client"
 )
 
@@ -240,28 +241,64 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 		},
 	})
 
+	var findUnused string
+	var findJSON, findQuiet bool
 	find := &cobra.Command{
-		Use:   "find <key>[=<value>]...",
-		Short: "Print the hashes of the objects carrying every given label",
-		Long:  "Print the hashes of the objects carrying every given label; a bare key matches any value.",
-		Args:  cobra.MinimumNArgs(1),
+		Use:   "find [<key>[=<value>]...]",
+		Short: "List the objects with their metadata: all, or those carrying every given label",
+		Long: "List the objects of the key's namespace with their metadata, in hash order: all,\n" +
+			"or those carrying every given label (a bare key matches any value). Prints a table,\n" +
+			"JSON lines (--json) or only the hashes (-q).",
 		RunE: func(cmd *cobra.Command, args []string) error {
-			sel, err := parseLabels(args, true)
-			if err != nil {
+			if findJSON && findQuiet {
+				return errors.New("--json and -q exclude each other")
+			}
+			var o cas.ListOptions
+			var err error
+			if o.Labels, err = parseLabels(args, true); err != nil {
 				return err
 			}
-			hashes, err := cl().FindByLabels(cmd.Context(), sel)
-			if err != nil {
-				return err
-			}
-			for _, h := range hashes {
-				if _, err := fmt.Fprintln(cmd.OutOrStdout(), h); err != nil {
+			if findUnused != "" {
+				if o.UnusedBefore, err = parseTime(findUnused, time.Now()); err != nil {
 					return err
 				}
 			}
-			return nil
+			w := cmd.OutOrStdout()
+			enc := json.NewEncoder(w)
+			if !findJSON && !findQuiet {
+				if err := printObjectHeader(w); err != nil {
+					return err
+				}
+			}
+			c := cl()
+			for {
+				page, err := c.ListObjects(cmd.Context(), o)
+				if err != nil {
+					return err
+				}
+				for _, e := range page.Objects {
+					switch {
+					case findJSON:
+						err = enc.Encode(e)
+					case findQuiet:
+						_, err = fmt.Fprintln(w, e.Hash)
+					default:
+						err = printObject(w, e)
+					}
+					if err != nil {
+						return err
+					}
+				}
+				if page.Next == "" {
+					return nil
+				}
+				o.After = page.Next
+			}
 		},
 	}
+	find.Flags().StringVar(&findUnused, "unused-before", "", "only objects last put before this RFC 3339 time or duration ago (e.g. 720h)")
+	find.Flags().BoolVar(&findJSON, "json", false, "print JSON lines, one object per line")
+	find.Flags().BoolVarP(&findQuiet, "quiet", "q", false, "print only the hashes")
 
 	var since, backupOut, backupDir string
 	var noBlobs, fullBackup bool

@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -286,6 +287,48 @@ func (c *Client) FindByLabels(ctx context.Context, sel map[string]string) ([]str
 		return nil, fmt.Errorf("storage: decode find result: %w", err)
 	}
 	return res.Hashes, nil
+}
+
+// ListObjects returns a page of the key's namespace's objects with their
+// metadata, in hash order, selected by o (labels: an empty value matches any
+// value). Pass the page's Next as o.After for the next one; the last page has
+// none.
+func (c *Client) ListObjects(ctx context.Context, o cas.ListOptions) (cas.ListPage, error) {
+	var page cas.ListPage
+	q := url.Values{}
+	for k, v := range o.Labels {
+		if v == "" {
+			q.Add("label", k)
+		} else {
+			q.Add("label", k+"="+v)
+		}
+	}
+	if !o.UnusedBefore.IsZero() {
+		q.Set("unused_before", o.UnusedBefore.UTC().Format(time.RFC3339))
+	}
+	if o.After != "" {
+		q.Set("after", o.After)
+	}
+	if o.Limit > 0 {
+		q.Set("limit", strconv.Itoa(o.Limit))
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.base+"/list?"+q.Encode(), nil)
+	if err != nil {
+		return page, err
+	}
+	resp, err := c.do(req)
+	if err != nil {
+		return page, err
+	}
+	defer goutils.CloseQuietly(resp.Body)
+	if resp.StatusCode != http.StatusOK {
+		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
+		return page, fmt.Errorf("storage: list objects: %s: %s", resp.Status, strings.TrimSpace(string(msg)))
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&page); err != nil {
+		return page, fmt.Errorf("storage: decode object list: %w", err)
+	}
+	return page, nil
 }
 
 // ErrBackupExpired is answered for an incremental backup from a token the

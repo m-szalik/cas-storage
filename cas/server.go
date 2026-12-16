@@ -7,6 +7,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -56,6 +57,9 @@ func storeOf(r *http.Request) *Store { return accessOf(r).store }
 //	PUT    /objects/{hash}/labels/{key} body = value, 204                  LABEL
 //	DELETE /objects/{hash}/labels/{key} 204 (idempotent)                   LABEL
 //	GET    /objects?label=k=v&label=k2  {hashes:[...]}, all must match     READ
+//	GET    /list?label=..&unused_before=..&after=<hash>&limit=1000          READ
+//	                        a page of objects with metadata, in hash order:
+//	                        {objects:[...], next} (next: after of the next page)
 //	GET    /backup?since=<token>&blobs=false                                 BACKUP
 //	                        tar stream: full, or incremental since a token;
 //	                        X-Backup-Token answers the next since; 410 when
@@ -195,19 +199,13 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 	})
 
 	handle("GET /objects", PermRead, func(w http.ResponseWriter, r *http.Request) {
-		params := r.URL.Query()["label"]
-		if len(params) == 0 {
-			http.Error(w, "at least one label=<key>[=<value>] required", http.StatusBadRequest)
+		sel, ok := labelSelectors(w, r)
+		if !ok {
 			return
 		}
-		sel := make(map[string]string, len(params))
-		for _, p := range params {
-			k, v, _ := strings.Cut(p, "=")
-			if old, dup := sel[k]; dup && old != v {
-				http.Error(w, "conflicting selectors for label "+k, http.StatusBadRequest)
-				return
-			}
-			sel[k] = v
+		if len(sel) == 0 {
+			http.Error(w, "at least one label=<key>[=<value>] required", http.StatusBadRequest)
+			return
 		}
 		hashes, err := storeOf(r).FindByLabels(sel)
 		if labelError(w, r, log, "find by labels", err) {
@@ -217,6 +215,40 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 			hashes = []string{}
 		}
 		writeJSON(w, FindResult{Hashes: hashes})
+	})
+
+	handle("GET /list", PermRead, func(w http.ResponseWriter, r *http.Request) {
+		q := r.URL.Query()
+		var o ListOptions
+		var ok bool
+		if o.Labels, ok = labelSelectors(w, r); !ok {
+			return
+		}
+		if v := q.Get("unused_before"); v != "" {
+			t, err := time.Parse(time.RFC3339, v)
+			if err != nil {
+				http.Error(w, "unused_before: want RFC 3339", http.StatusBadRequest)
+				return
+			}
+			o.UnusedBefore = t
+		}
+		if o.After = q.Get("after"); o.After != "" && !ValidHash(o.After) {
+			http.Error(w, "after: want an object hash", http.StatusBadRequest)
+			return
+		}
+		if v := q.Get("limit"); v != "" {
+			n, err := strconv.Atoi(v)
+			if err != nil || n < 1 || n > MaxListLimit {
+				http.Error(w, "limit: want 1.."+strconv.Itoa(MaxListLimit), http.StatusBadRequest)
+				return
+			}
+			o.Limit = n
+		}
+		page, err := storeOf(r).List(o)
+		if labelError(w, r, log, "list objects", err) {
+			return
+		}
+		writeJSON(w, page)
 	})
 
 	handle("GET /backup", PermBackup, func(w http.ResponseWriter, r *http.Request) {
@@ -276,6 +308,22 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 
 // labelError answers err (nil: nothing) as 404, 400 or 500 and reports
 // whether it did.
+// labelSelectors reads the label=<key>[=<value>] parameters (none: an empty
+// map); false when it answered 400.
+func labelSelectors(w http.ResponseWriter, r *http.Request) (map[string]string, bool) {
+	params := r.URL.Query()["label"]
+	sel := make(map[string]string, len(params))
+	for _, p := range params {
+		k, v, _ := strings.Cut(p, "=")
+		if old, dup := sel[k]; dup && old != v {
+			http.Error(w, "conflicting selectors for label "+k, http.StatusBadRequest)
+			return nil, false
+		}
+		sel[k] = v
+	}
+	return sel, true
+}
+
 func labelError(w http.ResponseWriter, r *http.Request, log *slog.Logger, op string, err error) bool {
 	switch {
 	case err == nil:

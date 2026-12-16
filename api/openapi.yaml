@@ -94,7 +94,8 @@ paths:
       summary: Find objects by labels
       description: |
         Answers the objects carrying every given label. Permission `READ`.
-        There is no listing of all objects: at least one `label` is required.
+        At least one `label` is required; `GET /list` lists all objects
+        with their metadata.
       parameters:
         - name: label
           in: query
@@ -118,6 +119,67 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/FindResult"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "500":
+          $ref: "#/components/responses/InternalError"
+
+  /list:
+    get:
+      tags: [objects]
+      operationId: listObjects
+      summary: List objects with their metadata
+      description: |
+        Answers a page of the objects with their metadata, in hash order:
+        all, or those matching the filters. Permission `READ`. Pass `next`
+        as `after` for the next page; the last page has no `next`. A page
+        may hold fewer objects than `limit` (even none) and still have a
+        `next`: without `label`, one page reads at most 100 000 records.
+      parameters:
+        - name: label
+          in: query
+          required: false
+          description: As for `GET /objects`; every label must match.
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
+          example: [kind=pdf, year]
+        - name: unused_before
+          in: query
+          required: false
+          description: Only objects last put before this time.
+          schema:
+            type: string
+            format: date-time
+        - name: after
+          in: query
+          required: false
+          description: Continue after this hash (`next` of the previous page).
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
+        - name: limit
+          in: query
+          required: false
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 10000
+            default: 1000
+      responses:
+        "200":
+          description: A page of objects.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ListPage"
         "400":
           $ref: "#/components/responses/BadRequest"
         "401":
@@ -539,6 +601,44 @@ components:
         deleted:
           type: boolean
           description: False when the object was put at or after `unused_before` and kept.
+    ListPage:
+      type: object
+      required: [objects]
+      properties:
+        objects:
+          type: array
+          items:
+            $ref: "#/components/schemas/ObjectEntry"
+        next:
+          type: string
+          description: The `after` of the next page; absent on the last one.
+    ObjectEntry:
+      type: object
+      required: [hash, size, stored_size, storage, gzip, last_put, labels]
+      properties:
+        hash:
+          type: string
+        size:
+          type: integer
+          format: int64
+          description: Uncompressed length.
+        stored_size:
+          type: integer
+          format: int64
+          description: Length as stored (compressed when gzip).
+        storage:
+          type: string
+          enum: [inline, file]
+          description: In the catalog database, or a file of its own.
+        gzip:
+          type: boolean
+        last_put:
+          type: string
+          format: date-time
+        labels:
+          type: object
+          additionalProperties:
+            type: string
     FindResult:
       type: object
       required: [hashes]
