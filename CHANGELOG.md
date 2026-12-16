@@ -1,0 +1,99 @@
+# Changelog
+
+All notable changes to `cas-storage`, `cascli`, the Go client package and the
+Helm chart are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and versions follow
+[Semantic Versioning](https://semver.org/).
+
+## [Unreleased]
+
+### Added
+
+- `PUT /objects/{hash}/labels` replaces all labels of an object in one request
+  and one commit (permission `LABEL`, body limited to 64 KiB, `{}` removes all
+  labels). Client: `ReplaceLabels`.
+- `cascli pack <file|dir>... -o seed.tar` builds a full backup archive from
+  files on disk without a server; `<file>.labels.json` provides labels.
+  `cascli restore` loads it into the key's namespace.
+- The backup archive format is documented in the README.
+- Metrics `cas_http_requests_in_flight_max_1m` and `cas_http_requests_in_flight_max`
+  with the peak number of concurrent requests (last minute and since start).
+
+### Changed
+
+- `cascli restore` sets an object's labels with one request (falls back to one
+  request per label on servers without the new route).
+- `cascli restore` applies several entries at once (`--workers`, default 4;
+  Go client: `client.RestoreWorkers`, default 1), which is much faster for many
+  small objects.
+- Putting a new object and a label update that changes nothing skip an empty
+  database commit (two fsyncs each), which speeds up uploads and restores.
+- Chart publishing to ghcr is retried on failure.
+
+## [0.3.0] - 2026-12-16
+
+### Added
+
+- Multiple storage backends with label-based placement rules, draining of a
+  backend and a background mover that relocates objects to match the rules.
+- S3 backend.
+- Remote `cas-storage` backend (store objects on another cas-storage server).
+- `GET /list` and object listing in `cascli find`, with label and last-put
+  filters and paging.
+- Helm chart: extra PVCs for backend volumes.
+
+### Changed
+
+- `cascli find` and `GET /list` show the backend holding each stored file.
+- Background tasks keep one run per task.
+
+## [0.2.0] - 2026-12-16
+
+### Added
+
+- `cascli backup` and `cascli restore` can work on a directory (`--dir`).
+- Backup progress is shown in `cascli`.
+- `GET /status` and `cascli status` list running tasks.
+- `task install` installs `cascli` with bash completion.
+
+## [0.1.0] - 2026-12-15
+
+### Added
+
+- Object catalog kept in `store.db`; small objects are stored inline in the
+  catalog database.
+- Full and incremental backups with a change log, and a backup task.
+- `GET /status` and `cascli status`.
+- Prometheus metrics at `GET /metrics` (optional `METRICS_ADDR` listener) and
+  `cascli metrics`.
+- `cascli` contexts with TLS options.
+- Container images are built on every push to `master`.
+
+### Changed
+
+- Orphan blobs left by an unclean shutdown are collected at start.
+- First start after an upgrade builds the catalog before listening. The Helm
+  chart adds a startup probe allowing 15 minutes for it and sets
+  `fsGroupChangePolicy: OnRootMismatch` to avoid a recursive chown.
+
+## [0.0.1] - 2026-11-18
+
+### Added
+
+- Content-addressed file store over HTTP, extracted from an internal storage
+  service.
+- API keys, namespaces and object labels.
+- Configurable upload size limit.
+- Labels stored in bbolt; directories are synced after creating objects and
+  labels.
+- `cascli` command line client, OpenAPI descriptor, Dockerfile.
+- Helm chart.
+- Release workflows: images and chart published to ghcr, `cascli` and
+  `cas-storage` archives attached to the GitHub Release.
+- MIT license.
+
+[Unreleased]: https://github.com/m-szalik/cas-storage/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/m-szalik/cas-storage/compare/v0.2.0...v0.3.0
+[0.2.0]: https://github.com/m-szalik/cas-storage/compare/v0.1.0...v0.2.0
+[0.1.0]: https://github.com/m-szalik/cas-storage/compare/v0.0.1...v0.1.0
+[0.0.1]: https://github.com/m-szalik/cas-storage/releases/tag/v0.0.1
