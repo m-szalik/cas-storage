@@ -4,13 +4,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
-	"errors"
 	"io"
 	"log/slog"
 	"os"
 	"time"
 
-	"github.com/m-szalik/goutils"
 	bolt "go.etcd.io/bbolt"
 )
 
@@ -74,11 +72,13 @@ func gunzip(data []byte) ([]byte, error) {
 	return io.ReadAll(zr)
 }
 
-// MoveInline moves the objects stored as blobs that are small enough to be
-// kept inline (InlineMaxSize) into the catalog database and removes their
-// blobs: for objects stored before inlining existed, or before the limit
-// was raised. Nothing moves back out when the limit is lowered. It is safe to
-// stop at any point (a crash leaves the blob as an orphan).
+// MoveInline moves the objects stored as blobs that belong inline (small
+// enough for InlineMaxSize, no rule placing them on a backend) into the
+// catalog database and removes their blobs: for objects stored before
+// inlining existed, or before the limit was raised. It runs at start, before
+// the server listens; the mover does the same later (and moves objects out
+// that no longer belong inline). It is safe to stop at any point (a crash
+// leaves the blob as an orphan).
 func (s *Store) MoveInline(ctx context.Context, log *slog.Logger) error {
 	if s.InlineMaxSize <= 0 {
 		return nil
@@ -87,10 +87,10 @@ func (s *Store) MoveInline(ctx context.Context, log *slog.Logger) error {
 	var moved int
 	var size int64
 	err := s.walkRecords(ctx, func(hash string, rec record) error {
-		if rec.loc != locLocal || rec.size > s.InlineMaxSize {
+		if rec.loc == locInline || rec.size > s.InlineMaxSize {
 			return nil
 		}
-		ok, err := s.moveInline(hash)
+		ok, err := s.moveInline(ctx, hash)
 		if err != nil {
 			return err
 		}
@@ -107,34 +107,18 @@ func (s *Store) MoveInline(ctx context.Context, log *slog.Logger) error {
 	return err
 }
 
-// moveInline moves one blob-stored object inline, keeping its stored form
-// and last-put time, and reports whether it did.
-func (s *Store) moveInline(hash string) (bool, error) {
-	defer s.lock(hash)()
-	rec, found, err := s.record(hash)
-	if err != nil || !found || rec.loc != locLocal || rec.size > s.InlineMaxSize {
+// moveInline moves one blob-stored object inline when it belongs there,
+// keeping its stored form and last-put time, and reports whether it did.
+func (s *Store) moveInline(ctx context.Context, hash string) (bool, error) {
+	rec, to, err := s.misplaced(hash)
+	if err != nil || to != locInline || rec.loc == locInline {
 		return false, err
 	}
-	b := Blob{Hash: hash, Gzip: rec.gzip}
-	r, _, err := s.blobs.Open(b)
-	if err != nil {
+	if err := s.moveObject(ctx, hash, rec, locInline); err != nil {
 		return false, err
 	}
-	data, err := io.ReadAll(r)
-	goutils.CloseQuietly(r)
-	if err != nil {
-		return false, err
-	}
-	old := rec
-	rec.loc, rec.stored = locInline, int64(len(data))
-	if err := s.db.Batch(func(tx *bolt.Tx) error { return putInline(tx, hash, rec, data) }); err != nil {
-		return false, err
-	}
-	s.counts.apply(&old, &rec)
-	if err := s.blobs.Remove(b); err != nil && !errors.Is(err, ErrNotFound) {
-		s.dirty.Store(true)
-	}
-	return true, nil
+	cur, _, err := s.record(hash)
+	return err == nil && cur.loc == locInline, err
 }
 
 // compressInline gzips a plain inline object when that pays off and answers

@@ -124,7 +124,11 @@ func (s *Store) CompressExisting(ctx context.Context, log *slog.Logger) (err err
 			}
 			return nil
 		}
-		tmp, err := s.compressBlob(Blob{Hash: hash}, rec.stored)
+		back, err := s.backend(rec.loc)
+		if err != nil || back.plainOnly() {
+			return nil
+		}
+		tmp, err := s.compressBlob(back, Blob{Hash: hash}, rec.stored)
 		if err != nil {
 			log.Warn("compress object", "hash", hash, "err", err)
 			return nil
@@ -153,12 +157,13 @@ func (s *Store) CompressExisting(ctx context.Context, log *slog.Logger) (err err
 	return err
 }
 
-// compressBlob is compressFile on the plain blob b; "" also when b is gone.
-func (s *Store) compressBlob(b Blob, size int64) (string, error) {
+// compressBlob is compressFile on the plain blob b of back; "" also when b is
+// gone.
+func (s *Store) compressBlob(back *storeBackend, b Blob, size int64) (string, error) {
 	if size < minCompressSize || size > maxCompressSize {
 		return "", nil
 	}
-	r, _, err := s.blobs.Open(b)
+	r, _, err := back.Backend.Open(b)
 	if errors.Is(err, ErrNotFound) {
 		return "", nil
 	}
@@ -175,14 +180,18 @@ func (s *Store) compressBlob(b Blob, size int64) (string, error) {
 func (s *Store) swapToCompressed(hash, tmp string) (int64, error) {
 	defer s.lock(hash)()
 	rec, found, err := s.record(hash)
-	if err != nil || !found || rec.gzip || rec.loc != locLocal {
+	if err != nil || !found || rec.gzip || rec.loc == locInline {
+		return 0, err
+	}
+	back, err := s.backend(rec.loc)
+	if err != nil || back.plainOnly() {
 		return 0, err
 	}
 	fi, err := os.Stat(tmp)
 	if err != nil {
 		return 0, err
 	}
-	if err := s.blobs.Import(tmp, Blob{Hash: hash, Gzip: true}, rec.mtime); err != nil {
+	if err := back.Backend.Import(tmp, Blob{Hash: hash, Gzip: true}, rec.mtime); err != nil {
 		return 0, err
 	}
 	old := rec
@@ -192,7 +201,7 @@ func (s *Store) swapToCompressed(hash, tmp string) (int64, error) {
 		return 0, err
 	}
 	s.counts.apply(&old, &rec)
-	if err := s.blobs.Remove(Blob{Hash: hash}); err != nil && !errors.Is(err, ErrNotFound) {
+	if err := back.Backend.Remove(Blob{Hash: hash}); err != nil && !errors.Is(err, ErrNotFound) {
 		s.dirty.Store(true)
 	}
 	return rec.stored, nil

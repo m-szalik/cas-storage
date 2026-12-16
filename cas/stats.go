@@ -23,6 +23,7 @@ type counts struct {
 	inline, inlineStored         int64
 	files, filesStored           int64
 	gzip                         int64
+	byLoc                        map[uint8]Usage // files by backend
 	orphanRun                    time.Time
 	orphansRemoved, orphansFreed int64
 }
@@ -48,6 +49,13 @@ func (c *counts) add(r *record, sign int64) {
 	} else {
 		c.files += sign
 		c.filesStored += sign * r.stored
+		if c.byLoc == nil {
+			c.byLoc = map[uint8]Usage{}
+		}
+		u := c.byLoc[r.loc]
+		u.Count += sign
+		u.StoredBytes += sign * r.stored
+		c.byLoc[r.loc] = u
 	}
 	if r.gzip {
 		c.gzip += sign
@@ -85,9 +93,21 @@ type NamespaceStatus struct {
 		Removed    int64      `json:"removed"`
 		FreedBytes int64      `json:"freed_bytes"`
 	} `json:"orphans"`
-	Volume   *Volume      `json:"volume,omitempty"` // nil where the platform cannot tell
-	Settings Settings     `json:"settings"`
-	Tasks    []TaskStatus `json:"tasks"` // running, and the last finished run of each
+	Volume   *Volume         `json:"volume,omitempty"` // nil where the platform cannot tell
+	Backends []BackendStatus `json:"backends"`
+	Settings Settings        `json:"settings"`
+	Tasks    []TaskStatus    `json:"tasks"` // running, and the last finished run of each
+}
+
+// BackendStatus is a backend the namespace keeps object files on.
+type BackendStatus struct {
+	Name    string  `json:"name"`
+	Type    string  `json:"type"`
+	Default bool    `json:"default,omitempty"` // new objects go there
+	Drain   bool    `json:"drain,omitempty"`   // being emptied
+	Objects Usage   `json:"objects"`
+	Volume  *Volume `json:"volume,omitempty"` // where the backend can tell
+	MinFree int64   `json:"min_free,omitempty"`
 }
 
 // Usage is a number of objects and the bytes they take as stored.
@@ -140,7 +160,19 @@ func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatu
 		st.Orphans.LastRun = &t
 	}
 	st.Orphans.Removed, st.Orphans.FreedBytes = c.orphansRemoved, c.orphansFreed
+	for _, b := range s.sortedBackends() {
+		st.Backends = append(st.Backends, BackendStatus{Name: b.Name, Type: b.Type, Default: b.loc == s.defaultLoc,
+			Drain: b.Drain, Objects: c.byLoc[b.loc]})
+	}
 	s.counts.mu.Unlock()
+	for i, b := range s.sortedBackends() {
+		if vb, ok := b.Backend.(VolumeBackend); ok {
+			if total, free, ok := vb.Volume(); ok {
+				st.Backends[i].Volume = &Volume{TotalBytes: total, FreeBytes: free}
+				st.Backends[i].MinFree = b.MinFree
+			}
+		}
+	}
 
 	err := s.db.View(func(tx *bolt.Tx) error {
 		st.DatabaseBytes = tx.Size()

@@ -39,6 +39,26 @@ func printStatus(w io.Writer, url string, st cas.Status) error {
 	if v := ns.Volume; v != nil {
 		line("volume", "%s free of %s", humanBytes(v.FreeBytes), humanBytes(v.TotalBytes))
 	}
+	for i, b := range ns.Backends {
+		name := ""
+		if i == 0 {
+			name = "backends"
+		}
+		s := fmt.Sprintf("%-10s %-4s %d files (%s)", b.Name, b.Type, b.Objects.Count, humanBytes(b.Objects.StoredBytes))
+		if v := b.Volume; v != nil {
+			s += fmt.Sprintf(", %s free of %s", humanBytes(v.FreeBytes), humanBytes(v.TotalBytes))
+			if b.MinFree > 0 {
+				s += fmt.Sprintf(" (min %s)", humanBytes(b.MinFree))
+			}
+		}
+		if b.Default {
+			s += ", default"
+		}
+		if b.Drain {
+			s += ", draining"
+		}
+		line(name, "%s", s)
+	}
 	set := ns.Settings
 	line("settings", "compress=%v allow_delete=%v inline_max_size=%s max_upload_size=%s",
 		set.Compress, set.AllowDelete, humanBytes(set.InlineMaxSize), humanBytes(set.MaxUploadSize))
@@ -67,6 +87,8 @@ func taskLine(t cas.TaskStatus, now time.Time) string {
 		s += fmt.Sprintf(", %d compressed, saved %s", t.Affected, humanBytes(t.Bytes))
 	case "collect-orphans":
 		s += fmt.Sprintf(", %d removed, freed %s", t.Affected, humanBytes(t.Bytes))
+	case "move-objects":
+		s += fmt.Sprintf(", %d moved (%s)", t.Affected, humanBytes(t.Bytes))
 	default:
 		s += ", " + humanBytes(t.Bytes) + " sent"
 	}
@@ -77,6 +99,9 @@ func taskLine(t cas.TaskStatus, now time.Time) string {
 		s += fmt.Sprintf(", took %s, finished %s", t.Finished.Sub(t.Started).Round(time.Second), t.Finished.UTC().Format(time.RFC3339))
 	} else {
 		s += fmt.Sprintf(", for %s", now.Sub(t.Started).Round(time.Second))
+	}
+	if t.Failed > 0 {
+		s += fmt.Sprintf(", %d failed", t.Failed)
 	}
 	if t.Error != "" {
 		s += ": " + t.Error

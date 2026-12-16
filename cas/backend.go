@@ -22,8 +22,8 @@ type BlobInfo struct {
 	ModTime time.Time
 }
 
-// Backend is where a Store keeps its blobs: the storage provider (the file
-// system today, S3 and others later). It only stores and serves bytes under
+// Backend is where a Store keeps its blobs: a storage provider (a file
+// system, S3, another cas-storage). It only stores and serves bytes under
 // a Blob name; hashing, deduplication, compression, labels and locking stay
 // in the Store, which also serialises the calls for one hash.
 //
@@ -39,8 +39,6 @@ type Backend interface {
 	Open(b Blob) (io.ReadSeekCloser, BlobInfo, error)
 	// Stat answers b's info.
 	Stat(b Blob) (BlobInfo, error)
-	// Touch sets b's modification time.
-	Touch(b Blob, mtime time.Time) error
 	// Remove deletes b.
 	Remove(b Blob) error
 	// Walk calls fn for every stored blob until fn or ctx fails. Blobs added

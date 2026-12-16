@@ -2,6 +2,7 @@ package cas
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -57,7 +58,16 @@ func (f *FSBackend) Import(path string, b Blob, mtime time.Time) error {
 		return fmt.Errorf("cas: mkdir shard: %w", err)
 	}
 	if err := os.Rename(path, dst); err != nil {
-		return fmt.Errorf("cas: rename: %w", err)
+		var le *os.LinkError
+		if !errors.As(err, &le) {
+			return fmt.Errorf("cas: rename: %w", err)
+		}
+		// Another file system (a backend on another volume): copy next to
+		// the destination, then rename there.
+		if err := copyInto(path, dst, mtime); err != nil {
+			return err
+		}
+		_ = os.Remove(path)
 	}
 	// The new name is durable only once its directory is synced: without it
 	// a power loss could lose an object already answered as created.
@@ -88,10 +98,6 @@ func (f *FSBackend) Stat(b Blob) (BlobInfo, error) {
 	return BlobInfo{Size: fi.Size(), ModTime: fi.ModTime()}, nil
 }
 
-func (f *FSBackend) Touch(b Blob, mtime time.Time) error {
-	return notFound(os.Chtimes(f.path(b), mtime, mtime))
-}
-
 func (f *FSBackend) Remove(b Blob) error {
 	return notFound(os.Remove(f.path(b)))
 }
@@ -118,6 +124,43 @@ func (f *FSBackend) Walk(ctx context.Context, fn func(b Blob, info BlobInfo) err
 		return fn(Blob{Hash: hash, Gzip: gz}, BlobInfo{Size: fi.Size(), ModTime: fi.ModTime()})
 	})
 }
+
+// copyInto copies the file src to a temp file in dst's directory, syncs it
+// and renames it to dst.
+func copyInto(src, dst string, mtime time.Time) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer goutils.CloseQuietly(in)
+	out, err := os.CreateTemp(filepath.Dir(dst), "import-*")
+	if err != nil {
+		return err
+	}
+	tmp := out.Name()
+	_, err = io.Copy(out, in)
+	if err == nil {
+		err = out.Sync()
+	}
+	if cerr := out.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Chtimes(tmp, mtime, mtime)
+	}
+	if err == nil {
+		err = os.Rename(tmp, dst)
+	}
+	if err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("cas: copy %s: %w", dst, err)
+	}
+	return nil
+}
+
+// Volume answers the size and free space of the file system holding the
+// backend.
+func (f *FSBackend) Volume() (total, free int64, ok bool) { return volumeOf(f.dir) }
 
 // mkdirAll is os.MkdirAll that also syncs the parent of every directory it
 // creates, so the new entries survive a crash.

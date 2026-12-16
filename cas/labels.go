@@ -220,7 +220,9 @@ func (s *Store) updateLabels(hash string, change func(map[string]string) bool) e
 	if !s.exists(hash) {
 		return ErrNotFound
 	}
-	return s.db.Batch(func(tx *bolt.Tx) error {
+	changed := false
+	err := s.db.Batch(func(tx *bolt.Tx) error {
+		changed = false
 		m, err := getLabels(tx, hash)
 		if err != nil {
 			return err
@@ -234,8 +236,13 @@ func (s *Store) updateLabels(hash string, change func(map[string]string) bool) e
 		if err := putLabels(tx, hash, m); err != nil {
 			return err
 		}
+		changed = true
 		return logChange(tx, opLabels, hash)
 	})
+	if err == nil && changed {
+		s.notifyLabels(hash) // its place may change
+	}
+	return err
 }
 
 // FindByLabels answers, sorted, the hashes of the objects that carry every

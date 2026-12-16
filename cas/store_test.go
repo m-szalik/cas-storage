@@ -115,7 +115,7 @@ func TestMkdirAllCreatesNestedAndExisting(t *testing.T) {
 
 // objectPath is where the file-system backend keeps hash's plain blob.
 func objectPath(s *Store, hash string) string {
-	return s.blobs.(*FSBackend).path(Blob{Hash: hash})
+	return s.backends[locLocal].Backend.(*FSBackend).path(Blob{Hash: hash})
 }
 
 // setPutTime sets the object's last-put time in the catalog.

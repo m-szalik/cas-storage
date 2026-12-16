@@ -13,15 +13,16 @@ import (
 // tasks and the last finished run of each name, in memory.
 type TaskStatus struct {
 	Name     string     `json:"name"`
-	State    string     `json:"state"` // running, done, failed or cancelled
+	State    string     `json:"state"` // running, paused, done, failed or cancelled
 	Detail   string     `json:"detail,omitempty"`
 	Started  time.Time  `json:"started"`
 	Finished *time.Time `json:"finished,omitempty"`
-	Items    int64      `json:"items"`           // objects processed (backup: written)
-	Total    int64      `json:"total,omitempty"` // objects to process, when known
-	Affected int64      `json:"affected"`        // objects compressed or removed
-	Bytes    int64      `json:"bytes"`           // bytes saved, freed or sent
-	Error    string     `json:"error,omitempty"`
+	Items    int64      `json:"items"`            // objects processed (backup: written)
+	Total    int64      `json:"total,omitempty"`  // objects to process, when known
+	Affected int64      `json:"affected"`         // objects compressed, removed or moved
+	Bytes    int64      `json:"bytes"`            // bytes saved, freed, sent or moved
+	Failed   int64      `json:"failed,omitempty"` // objects skipped after an error
+	Error    string     `json:"error,omitempty"`  // also why a task is paused
 }
 
 // tasks are the tasks of a store.

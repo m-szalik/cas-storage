@@ -32,13 +32,24 @@ var (
 	hashRe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 )
 
-// Store is a content-addressed store. Its blobs live in a Backend; the
-// catalog of its objects (see catalog.go), their labels and the staged
-// uploads are kept under a local root directory (a PV mount).
+// Store is a content-addressed store. Its blobs live on backends (see
+// backends.go); the catalog of its objects (see catalog.go), their labels and
+// the staged uploads are kept under a local root directory (a PV mount).
 type Store struct {
-	blobs  Backend
-	root   string
-	tmpDir string
+	// backends by loc: "local" and the configured ones (SetBackends).
+	backends   map[uint8]*storeBackend
+	defaultLoc uint8 // where new objects go
+	rules      []rule
+	// moveQ has the objects whose labels changed, for the mover; past its
+	// size moveRescan asks for a full scan.
+	moveQ      chan string
+	moveRescan atomic.Bool
+	limiter    *RateLimiter // of the mover's copies
+	// collecting is held by CollectOrphans, and shared by a move between
+	// its copy's import and its commit (an orphan until then).
+	collecting sync.RWMutex
+	root       string
+	tmpDir     string
 	// Compress stores new text, XML, HTML and JSON objects gzipped (see
 	// compress.go). Objects already gzipped are read either way.
 	Compress bool
@@ -91,7 +102,12 @@ func Open(root string) (*Store, error) {
 // without a catalog yet (from an earlier version) gets one first, from the
 // blobs. Close it to release its database.
 func New(root string, blobs Backend) (*Store, error) {
-	s := &Store{blobs: blobs, root: root, tmpDir: filepath.Join(root, "tmp")}
+	s := &Store{root: root, tmpDir: filepath.Join(root, "tmp"), defaultLoc: locLocal,
+		moveQ: make(chan string, moveQueueLen),
+		backends: map[uint8]*storeBackend{locLocal: {
+			BackendSpec: BackendSpec{Name: LocalBackend, Type: "fs", Backend: blobs, MinFree: DefaultMinFree},
+			loc:         locLocal,
+		}}}
 	if err := mkdirAll(s.tmpDir); err != nil {
 		return nil, fmt.Errorf("cas: mkdir %s: %w", s.tmpDir, err)
 	}
@@ -157,7 +173,8 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 	hash = hex.EncodeToString(h.Sum(nil))
 	inline := s.InlineMaxSize > 0 && size <= s.InlineMaxSize
 	src, b := tmpName, Blob{Hash: hash}
-	if s.Compress && !inline && !s.exists(hash) {
+	dst := s.backends[s.defaultLoc]
+	if s.Compress && !inline && !dst.plainOnly() && !s.exists(hash) {
 		gz, err := s.compressFile(tmp, size)
 		if err != nil {
 			_ = tmp.Close()
@@ -195,7 +212,7 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 		s.counts.apply(nil, &rec)
 		return hash, size, false, nil
 	}
-	rec := record{loc: locLocal, gzip: b.Gzip, size: size, stored: size, mtime: now}
+	rec := record{loc: dst.loc, gzip: b.Gzip, size: size, stored: size, mtime: now}
 	if b.Gzip {
 		fi, err := os.Stat(src)
 		if err != nil {
@@ -205,7 +222,7 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 	}
 	// Blob first, record second: a crash in between leaves an orphan blob,
 	// never a record without its blob.
-	if err := s.blobs.Import(src, b, now); err != nil {
+	if err := dst.Backend.Import(src, b, now); err != nil {
 		return "", 0, false, err
 	}
 	err = s.db.Batch(func(tx *bolt.Tx) error {
@@ -277,7 +294,11 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 			}
 			return bytesBlob{bytes.NewReader(data)}, info, nil
 		}
-		r, bi, err := s.blobs.Open(Blob{Hash: hash, Gzip: rec.gzip})
+		back, err := s.backend(rec.loc)
+		if err != nil {
+			return nil, ObjectInfo{}, err
+		}
+		r, bi, err := back.Backend.Open(Blob{Hash: hash, Gzip: rec.gzip})
 		if errors.Is(err, ErrNotFound) {
 			if attempt < 2 {
 				continue
@@ -338,7 +359,11 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 	if rec.loc == locInline {
 		return rec.size, true, nil
 	}
-	if err := s.blobs.Remove(Blob{Hash: hash, Gzip: rec.gzip}); err != nil && !errors.Is(err, ErrNotFound) {
+	back, err := s.backend(rec.loc)
+	if err == nil {
+		err = back.Backend.Remove(Blob{Hash: hash, Gzip: rec.gzip})
+	}
+	if err != nil && !errors.Is(err, ErrNotFound) {
 		s.dirty.Store(true) // the next start collects it
 	}
 	return rec.size, true, nil

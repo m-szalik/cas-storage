@@ -155,7 +155,7 @@ func TestMovedBlobIsAnOrphan(t *testing.T) {
 	s, _ := Open(root)
 	h, _, _, _ := s.Put(bytes.NewReader([]byte("tiny")))
 	s.InlineMaxSize = 16 << 10
-	if _, err := s.moveInline(h); err != nil {
+	if _, err := s.moveInline(context.Background(), h); err != nil {
 		t.Fatal(err)
 	}
 	writeOldBlob(t, root, []byte("tiny"), false, time.Now())

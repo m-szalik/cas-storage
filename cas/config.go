@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"strings"
 	"sync"
+	"time"
 
 	"gopkg.in/yaml.v3"
 )
@@ -39,10 +41,52 @@ type Config struct {
 	MaxUploadSize *ByteSize `yaml:"max_upload_size"`
 	// InlineMaxSize: objects up to this size are kept in the catalog
 	// database instead of a file; unset means DefaultInlineMaxSize, 0 none.
-	InlineMaxSize *ByteSize                  `yaml:"inline_max_size"`
-	Namespaces    map[string]NamespaceConfig `yaml:"namespaces"`
-	Keys          []KeyConfig                `yaml:"keys"`
+	InlineMaxSize *ByteSize `yaml:"inline_max_size"`
+	// Backends the namespaces may keep object files on, besides "local"
+	// (<namespace root>/objects); each namespace in a place of its own.
+	Backends map[string]BackendConfig `yaml:"backends"`
+	// DefaultBackend is where new objects go; empty means "local".
+	DefaultBackend string                     `yaml:"default_backend"`
+	Mover          MoverConfig                `yaml:"mover"`
+	Namespaces     map[string]NamespaceConfig `yaml:"namespaces"`
+	Keys           []KeyConfig                `yaml:"keys"`
 }
+
+// BackendConfig describes a backend.
+type BackendConfig struct {
+	Type string `yaml:"type"` // fs
+	// Path (fs) is a directory, e.g. a volume on another disk; namespace ns
+	// keeps its files in <path>/<ns>.
+	Path string `yaml:"path"`
+	// MinFree (fs) is the space to keep free; unset means 1GiB. The mover
+	// pauses rather than go below it.
+	MinFree *ByteSize `yaml:"min_free"`
+	// Drain: no object goes there any more; the mover moves them away.
+	Drain bool `yaml:"drain"`
+}
+
+// MoverConfig tunes the background moving of objects between backends.
+type MoverConfig struct {
+	// RateLimit caps the bytes the mover copies per second, all namespaces
+	// together; unset means 50MiB, 0 no limit.
+	RateLimit *ByteSize `yaml:"rate_limit"`
+	// ScanInterval is how often the whole catalog is checked; unset means
+	// 24h, 0 only at start.
+	ScanInterval *time.Duration `yaml:"scan_interval"`
+}
+
+// RuleConfig places the objects carrying every given label (an empty value
+// matches any value) on a backend.
+type RuleConfig struct {
+	Labels  map[string]string `yaml:"labels"`
+	Backend string            `yaml:"backend"`
+}
+
+// Mover defaults.
+const (
+	DefaultMoveRateLimit    = 50 << 20
+	DefaultMoveScanInterval = 24 * time.Hour
+)
 
 // NamespaceConfig describes one namespace (a fully separate store).
 type NamespaceConfig struct {
@@ -52,6 +96,12 @@ type NamespaceConfig struct {
 	MaxUploadSize *ByteSize `yaml:"max_upload_size"`
 	// InlineMaxSize overrides Config.InlineMaxSize for this namespace.
 	InlineMaxSize *ByteSize `yaml:"inline_max_size"`
+	// Backend overrides Config.DefaultBackend for this namespace.
+	Backend string `yaml:"backend"`
+	// Rules place objects by their labels; the first that matches wins.
+	// Objects no rule places stay inline when small enough, else go to the
+	// default backend.
+	Rules []RuleConfig `yaml:"rules"`
 }
 
 // KeyConfig is one API key, bound to exactly one namespace.
@@ -66,7 +116,10 @@ type KeyConfig struct {
 type Auth struct {
 	// Namespaces holds the open store of every configured namespace.
 	Namespaces map[string]*Store
-	keys       map[[sha256.Size]byte]*access
+	// MoveScanInterval is how often the mover checks every object (0: only
+	// at start); see Store.RunMover.
+	MoveScanInterval time.Duration
+	keys             map[[sha256.Size]byte]*access
 
 	metricsOnce sync.Once
 	reqMetrics  *requestMetrics
@@ -148,7 +201,54 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 		}
 	}
 
-	auth := &Auth{Namespaces: map[string]*Store{}, keys: map[[sha256.Size]byte]*access{}}
+	for name, bc := range c.Backends {
+		if name == LocalBackend || !namespaceRe.MatchString(name) {
+			return nil, fmt.Errorf("invalid backend name %q", name)
+		}
+		switch bc.Type {
+		case "fs":
+			if bc.Path == "" {
+				return nil, fmt.Errorf("backend %s: path required", name)
+			}
+			abs, err := filepath.Abs(bc.Path)
+			if err != nil {
+				return nil, fmt.Errorf("backend %s: path %q: %w", name, bc.Path, err)
+			}
+			// A backend walks its directory for orphans: it may not hold a
+			// namespace's root or another backend, nor sit inside one.
+			for ns := range roots {
+				dir := filepath.Join(abs, ns)
+				for other, root := range roots {
+					if within(dir, root) || within(root, dir) {
+						return nil, fmt.Errorf("backend %s: %s overlaps namespace %s (%s)", name, dir, other, root)
+					}
+				}
+			}
+			for other, oc := range c.Backends {
+				if oabs, _ := filepath.Abs(oc.Path); other != name && oc.Type == "fs" && (within(abs, oabs) || within(oabs, abs)) {
+					return nil, fmt.Errorf("backends %s and %s overlap", name, other)
+				}
+			}
+		default:
+			return nil, fmt.Errorf("backend %s: unknown type %q", name, bc.Type)
+		}
+	}
+	if c.DefaultBackend != "" && c.DefaultBackend != LocalBackend {
+		if _, ok := c.Backends[c.DefaultBackend]; !ok {
+			return nil, fmt.Errorf("default_backend %q is not configured", c.DefaultBackend)
+		}
+	}
+	limit := int64(DefaultMoveRateLimit)
+	if c.Mover.RateLimit != nil {
+		limit = int64(*c.Mover.RateLimit)
+	}
+	limiter := NewRateLimiter(limit)
+
+	auth := &Auth{Namespaces: map[string]*Store{}, keys: map[[sha256.Size]byte]*access{},
+		MoveScanInterval: DefaultMoveScanInterval}
+	if c.Mover.ScanInterval != nil {
+		auth.MoveScanInterval = *c.Mover.ScanInterval
+	}
 	for i, k := range c.Keys {
 		if len(k.Key) < minKeyLen {
 			return nil, fmt.Errorf("key #%d: shorter than %d characters", i+1, minKeyLen)
@@ -190,12 +290,52 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 		if ns.InlineMaxSize != nil {
 			s.InlineMaxSize = int64(*ns.InlineMaxSize)
 		}
+		s.limiter = limiter
 		auth.Namespaces[name] = s
+		if err := c.setBackends(s, name, ns); err != nil {
+			_ = auth.Close()
+			return nil, fmt.Errorf("namespace %s: %w", name, err)
+		}
 	}
 	for _, a := range auth.keys {
 		a.store = auth.Namespaces[a.namespace]
 	}
 	return auth, nil
+}
+
+// setBackends gives the store of namespace name its backends and rules.
+func (c Config) setBackends(s *Store, name string, ns NamespaceConfig) error {
+	var specs []BackendSpec
+	for bname, bc := range c.Backends {
+		sp := BackendSpec{Name: bname, Type: bc.Type, Drain: bc.Drain}
+		switch bc.Type {
+		case "fs":
+			fsb, err := NewFSBackend(filepath.Join(bc.Path, name))
+			if err != nil {
+				return fmt.Errorf("backend %s: %w", bname, err)
+			}
+			sp.Backend, sp.MinFree = fsb, DefaultMinFree
+			if bc.MinFree != nil {
+				sp.MinFree = int64(*bc.MinFree)
+			}
+		}
+		specs = append(specs, sp)
+	}
+	def := c.DefaultBackend
+	if ns.Backend != "" {
+		def = ns.Backend
+	}
+	rules := make([]Rule, len(ns.Rules))
+	for i, r := range ns.Rules {
+		rules[i] = Rule{Labels: r.Labels, Backend: r.Backend}
+	}
+	return s.SetBackends(specs, def, rules)
+}
+
+// within reports whether path is dir or inside it.
+func within(path, dir string) bool {
+	rel, err := filepath.Rel(dir, path)
+	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // Close closes the stores of all namespaces.

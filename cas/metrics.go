@@ -176,6 +176,27 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 			p.sample("cas_volume_bytes", float64(v.FreeBytes), "namespace", s.name, "kind", "free")
 		}
 	}
+	p.family("cas_backend_objects", "gauge", "Object files on a backend.")
+	for _, s := range stats {
+		for _, b := range s.st.Backends {
+			p.sample("cas_backend_objects", float64(b.Objects.Count), "namespace", s.name, "backend", b.Name)
+		}
+	}
+	p.family("cas_backend_stored_bytes", "gauge", "Bytes of the object files on a backend.")
+	for _, s := range stats {
+		for _, b := range s.st.Backends {
+			p.sample("cas_backend_stored_bytes", float64(b.Objects.StoredBytes), "namespace", s.name, "backend", b.Name)
+		}
+	}
+	p.family("cas_backend_volume_bytes", "gauge", "A backend's file system: total and free bytes.")
+	for _, s := range stats {
+		for _, b := range s.st.Backends {
+			if v := b.Volume; v != nil {
+				p.sample("cas_backend_volume_bytes", float64(v.TotalBytes), "namespace", s.name, "backend", b.Name, "kind", "total")
+				p.sample("cas_backend_volume_bytes", float64(v.FreeBytes), "namespace", s.name, "backend", b.Name, "kind", "free")
+			}
+		}
+	}
 	p.family("cas_tasks_running", "gauge", "Background tasks and backups running, by task.")
 	for _, s := range stats {
 		running := map[string]int{}

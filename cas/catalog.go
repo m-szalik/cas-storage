@@ -235,7 +235,8 @@ func (s *Store) buildCatalog() error {
 		batch = batch[:0]
 		return err
 	}
-	err := s.blobs.Walk(context.Background(), func(b Blob, info BlobInfo) error {
+	local := s.backends[locLocal].Backend
+	err := local.Walk(context.Background(), func(b Blob, info BlobInfo) error {
 		rec := record{loc: locLocal, gzip: b.Gzip, size: info.Size, stored: info.Size, mtime: info.ModTime}
 		if b.Gzip {
 			n, err := s.gzipBlobSize(b, info.Size)
@@ -271,7 +272,7 @@ func (s *Store) buildCatalog() error {
 		log.Info("catalog built", "blobs", blobs, "dur", time.Since(start).String())
 	}
 	for _, b := range plainDups {
-		_ = s.blobs.Remove(b)
+		_ = local.Remove(b)
 	}
 	// A freshly built catalog matches the Backend: nothing to collect.
 	s.wasClean = true
@@ -280,7 +281,7 @@ func (s *Store) buildCatalog() error {
 
 // gzipBlobSize reads the uncompressed length of the gzip blob b.
 func (s *Store) gzipBlobSize(b Blob, stored int64) (int64, error) {
-	r, _, err := s.blobs.Open(b)
+	r, _, err := s.backends[locLocal].Backend.Open(b)
 	if err != nil {
 		return 0, err
 	}
@@ -335,29 +336,37 @@ func (s *Store) walkRecords(ctx context.Context, fn func(hash string, r record) 
 
 // CollectOrphans removes the blobs that have no record (left by a crash
 // between a blob's import and its commit, or between a commit and the
-// removal it was for). It walks the whole Backend, so it runs only when the
+// removal it was for). It walks every backend, so it runs only when the
 // last run did not close the store cleanly.
 func (s *Store) CollectOrphans(ctx context.Context, log *slog.Logger) error {
 	if s.wasClean {
 		return nil
 	}
+	s.collecting.Lock()
+	defer s.collecting.Unlock()
 	start := time.Now()
 	k := s.tasks.start("collect-orphans", "", 0)
 	var removed int
 	var freed int64
-	err := s.blobs.Walk(ctx, func(b Blob, info BlobInfo) error {
-		defer k.update(func(st *TaskStatus) { st.Items, st.Affected, st.Bytes = st.Items+1, int64(removed), freed })
-		orphan, err := s.removeOrphan(b)
-		if err != nil {
-			log.Warn("collect orphan", "hash", b.Hash, "gzip", b.Gzip, "err", err)
+	var err error
+	for _, back := range s.sortedBackends() {
+		err = errors.Join(err, back.Backend.Walk(ctx, func(b Blob, info BlobInfo) error {
+			defer k.update(func(st *TaskStatus) { st.Items, st.Affected, st.Bytes = st.Items+1, int64(removed), freed })
+			orphan, err := s.removeOrphan(back, b)
+			if err != nil {
+				log.Warn("collect orphan", "backend", back.Name, "hash", b.Hash, "gzip", b.Gzip, "err", err)
+				return nil
+			}
+			if orphan {
+				removed++
+				freed += info.Size
+			}
 			return nil
+		}))
+		if ctx.Err() != nil {
+			break
 		}
-		if orphan {
-			removed++
-			freed += info.Size
-		}
-		return nil
-	})
+	}
 	log.Info("orphan blobs collected", "removed", removed, "freed_bytes", freed, "dur", time.Since(start).String())
 	s.counts.mu.Lock()
 	s.counts.orphanRun = time.Now()
@@ -368,18 +377,19 @@ func (s *Store) CollectOrphans(ctx context.Context, log *slog.Logger) error {
 	return err
 }
 
-// removeOrphan removes b when no record names it, under its hash's lock (a
-// Put may be between its import and its commit), and reports whether it did.
-func (s *Store) removeOrphan(b Blob) (bool, error) {
+// removeOrphan removes b from back when no record names it there, under its
+// hash's lock (a Put or a move may be between its import and its commit),
+// and reports whether it did.
+func (s *Store) removeOrphan(back *storeBackend, b Blob) (bool, error) {
 	defer s.lock(b.Hash)()
 	rec, found, err := s.record(b.Hash)
 	if err != nil {
 		return false, err
 	}
-	if found && rec.loc == locLocal && rec.gzip == b.Gzip {
+	if found && rec.loc == back.loc && rec.gzip == b.Gzip {
 		return false, nil
 	}
-	if err := s.blobs.Remove(b); err != nil && !errors.Is(err, ErrNotFound) {
+	if err := back.Backend.Remove(b); err != nil && !errors.Is(err, ErrNotFound) {
 		return false, err
 	}
 	return true, nil

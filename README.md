@@ -54,11 +54,11 @@ Each namespace is a separate store under its own directory (`<root>`, by
 default `<STORAGE_DIR>/<namespace>`); namespaces share nothing, so the same
 content put in two namespaces is stored twice.
 
-The blobs go through a storage provider (`cas.Backend`: import, open, stat,
-touch, remove, walk). The only provider today is the file system
-(`cas.FSBackend`, `<root>/objects`); hashing, deduplication, compression,
-the catalog, labels and locking sit above it in `cas.Store`, so another
-provider (e.g. S3) only has to store bytes. Uploads are staged and the
+The blobs go through storage providers (`cas.Backend`: import, open, stat,
+remove, walk). Every namespace has the backend `local` (`<root>/objects`)
+and may use the ones of the config (see [Backends](#backends)); hashing,
+deduplication, compression, the catalog, labels and locking sit above them in
+`cas.Store`, so a provider only has to store bytes. Uploads are staged and the
 catalog and labels kept under `<root>` whatever the provider.
 
 1. The body is streamed to `<root>/tmp` while its SHA-256 is computed, then synced.
@@ -91,8 +91,8 @@ renamed to `<root>/store.db` and the catalog is built from the files in
 listening only when that is done. Label files of the even earlier
 `<root>/labels/ab/cd/<hash>.json` layout are imported and removed.
 Then, still before listening, the objects small enough to be kept inline move
-into the database (also after `inline_max_size` grows; nothing moves back out
-when it shrinks).
+into the database (also after `inline_max_size` grows). When it shrinks, the
+mover moves the larger ones out to the default backend, in the background.
 
 ### Backup
 
@@ -184,6 +184,58 @@ keys:
 6. `inline_max_size`: objects up to this size are kept in the catalog
    database instead of files, globally and per namespace. Same units, at most
    `1MiB`. Default `16KiB`; `0` keeps every object as a file.
+
+### Backends
+
+Object files may live on several backends, e.g. volumes on different disks;
+rules move objects between them by their labels, in the background.
+
+```yaml
+backends:
+  archive: {type: fs, path: /mnt/archive}               # files of namespace ns in /mnt/archive/ns
+  old:     {type: fs, path: /mnt/old, drain: true}      # being emptied
+default_backend: local      # where new objects go (default local: <root>/objects)
+mover:
+  rate_limit: 50MiB         # bytes per second the mover copies, all namespaces (default; 0 = no limit)
+  scan_interval: 24h        # full check of every object (default; 0 = only at start)
+namespaces:
+  docs:
+    backend: archive        # optional, overrides default_backend
+    rules:                  # the first that matches wins
+      - labels: {tier: archive}           # every label must match
+        backend: archive
+      - labels: {kind: video, year: ""}   # "" = any value
+        backend: archive
+```
+
+1. Where an object belongs: the backend of the first rule its labels match,
+   else inline (in `store.db`) when it is up to `inline_max_size`, else the
+   default backend. That holds for objects of every kind: an inline object a
+   rule matches goes out to that backend, and comes back inline when no rule
+   matches any more (so does a file up to `inline_max_size`, and an inline
+   object above it goes to the default backend).
+2. New objects go inline or to the default backend; the mover moves them
+   later. It checks every object at start and every `scan_interval`, and an
+   object as soon as its labels change. Its runs show in `cascli status` as
+   the task `move-objects` (objects checked, moved, bytes).
+3. A move copies the stored bytes (through `rate_limit`), switches the record,
+   then removes the old copy; reads keep working meanwhile, and a crash leaves
+   at most an orphan, removed at the next start.
+4. A file system backend keeps `min_free` free (default `1GiB`): when an object
+   would not fit, the mover pauses (state `paused`, with the reason, in
+   `cascli status`) and tries again 5 minutes later. Any other failure to
+   write to a backend pauses it too; an object whose bytes are gone is
+   skipped (`failed`).
+5. `drain: true`: nothing is placed there any more and the mover moves its
+   objects where they belong. A backend still holding objects cannot be
+   removed from the config (the start fails, naming it); a drained, empty one
+   can. The default backend cannot be drained.
+6. Backends get an id in `store.db`, so renaming one means moving its objects
+   (drain the old name); reordering does not matter. A backend may not
+   overlap a namespace's root or another backend.
+7. `cascli status` shows the files, bytes and free space per backend; the
+   metrics `cas_backend_objects`, `cas_backend_stored_bytes` and
+   `cas_backend_volume_bytes` too.
 
 Objects stored before namespaces existed sit in `<STORAGE_DIR>/objects`; to
 keep serving them, give one namespace `path: <STORAGE_DIR>`. A namespace path

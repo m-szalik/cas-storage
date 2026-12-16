@@ -672,7 +672,7 @@ components:
           format: int64
         namespace:
           type: object
-          required: [namespace, objects, database_bytes, change_log, orphans, settings, tasks]
+          required: [namespace, objects, database_bytes, change_log, orphans, backends, settings, tasks]
           properties:
             namespace:
               type: string
@@ -756,6 +756,37 @@ components:
                 max_upload_size:
                   type: integer
                   format: int64
+            backends:
+              type: array
+              description: The backends the namespace keeps object files on (`local` first).
+              items:
+                type: object
+                required: [name, type, objects]
+                properties:
+                  name:
+                    type: string
+                  type:
+                    type: string
+                  default:
+                    type: boolean
+                    description: New objects go there.
+                  drain:
+                    type: boolean
+                  objects:
+                    $ref: "#/components/schemas/Usage"
+                  volume:
+                    type: object
+                    required: [total_bytes, free_bytes]
+                    properties:
+                      total_bytes:
+                        type: integer
+                        format: int64
+                      free_bytes:
+                        type: integer
+                        format: int64
+                  min_free:
+                    type: integer
+                    format: int64
             tasks:
               type: array
               description: Background tasks and backups of the namespace, in memory since start, running ones and the last finished run of each name.
@@ -767,10 +798,10 @@ components:
       properties:
         name:
           type: string
-          description: compress-existing, collect-orphans or backup.
+          description: compress-existing, collect-orphans, move-objects or backup.
         state:
           type: string
-          enum: [running, done, failed, cancelled]
+          enum: [running, paused, done, failed, cancelled]
         detail:
           type: string
           description: 'backup: full, or incremental since a token; ", without blobs".'
@@ -791,13 +822,18 @@ components:
         affected:
           type: integer
           format: int64
-          description: Objects compressed or removed.
+          description: Objects compressed, removed or moved.
         bytes:
           type: integer
           format: int64
-          description: Bytes saved (compress-existing), freed (collect-orphans) or sent (backup).
+          description: Bytes saved (compress-existing), freed (collect-orphans), moved (move-objects) or sent (backup).
+        failed:
+          type: integer
+          format: int64
+          description: Objects skipped after an error.
         error:
           type: string
+          description: Why the task failed, or why it is paused.
 
   responses:
     BadRequest:

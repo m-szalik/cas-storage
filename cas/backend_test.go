@@ -36,9 +36,6 @@ func testBackend(t *testing.T, b Backend) {
 	if _, _, err := b.Open(plain); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Open(absent) = %v", err)
 	}
-	if err := b.Touch(plain, time.Now()); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("Touch(absent) = %v", err)
-	}
 	if err := b.Remove(plain); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("Remove(absent) = %v", err)
 	}
@@ -69,14 +66,6 @@ func testBackend(t *testing.T, b Backend) {
 	}
 	if _, err := b.Stat(gz); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("the other form exists: %v", err)
-	}
-
-	later := mtime.Add(time.Minute)
-	if err := b.Touch(plain, later); err != nil {
-		t.Fatal(err)
-	}
-	if info, err := b.Stat(plain); err != nil || !info.ModTime.Equal(later) {
-		t.Fatalf("Stat after Touch = %+v, %v", info, err)
 	}
 
 	if err := b.Import(stage("zipped"), gz, mtime); err != nil {
@@ -164,18 +153,6 @@ func (m *memBackend) Stat(b Blob) (BlobInfo, error) {
 		return BlobInfo{}, ErrNotFound
 	}
 	return BlobInfo{Size: int64(len(bl.data)), ModTime: bl.mtime}, nil
-}
-
-func (m *memBackend) Touch(b Blob, mtime time.Time) error {
-	m.mu.Lock()
-	defer m.mu.Unlock()
-	bl, ok := m.blobs[b]
-	if !ok {
-		return ErrNotFound
-	}
-	bl.mtime = mtime
-	m.blobs[b] = bl
-	return nil
 }
 
 func (m *memBackend) Remove(b Blob) error {

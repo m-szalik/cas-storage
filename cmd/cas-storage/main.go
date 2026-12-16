@@ -74,7 +74,8 @@ func main() {
 	}
 
 	// After an unclean shutdown, blobs left without a catalog record are
-	// removed in the background.
+	// removed in the background. The mover keeps every object on the backend
+	// its labels and size place it on.
 	for name, store := range auth.Namespaces {
 		nsLog := log.With("namespace", name)
 		go func() {
@@ -82,6 +83,7 @@ func main() {
 				nsLog.Error("collect orphan blobs", "err", err)
 			}
 		}()
+		go store.RunMover(ctx, nsLog, auth.MoveScanInterval)
 	}
 
 	// Change-log entries older than the retention go at start and daily;
