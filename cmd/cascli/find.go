@@ -11,7 +11,7 @@ import (
 
 // The object table has fixed-width columns, so it is printed as the pages
 // come.
-const objectRow = "%-64s  %10s  %10s  %-7s  %-4s  %-20s  %s\n"
+const objectRow = "%-64s  %10s  %10s  %-10s  %-4s  %-20s  %s\n"
 
 func printObjectHeader(w io.Writer) error {
 	_, err := fmt.Fprintf(w, objectRow, "HASH", "SIZE", "STORED", "STORAGE", "GZIP", "LAST PUT", "LABELS")
@@ -27,7 +27,11 @@ func printObject(w io.Writer, e cas.ObjectEntry) error {
 	for _, k := range sortedKeys(e.Labels) {
 		labels = append(labels, k+"="+e.Labels[k])
 	}
-	_, err := fmt.Fprintf(w, objectRow, e.Hash, humanBytes(e.Size), humanBytes(e.StoredSize), e.Storage, gz,
+	storage := e.Storage // inline, or the backend of a file
+	if e.Backend != "" {
+		storage = e.Backend
+	}
+	_, err := fmt.Fprintf(w, objectRow, e.Hash, humanBytes(e.Size), humanBytes(e.StoredSize), storage, gz,
 		e.LastPut.UTC().Format(time.RFC3339), strings.Join(labels, ","))
 	return err
 }

@@ -29,9 +29,10 @@ type ListOptions struct {
 // ObjectEntry is an object with its metadata.
 type ObjectEntry struct {
 	Hash       string            `json:"hash"`
-	Size       int64             `json:"size"`        // uncompressed
-	StoredSize int64             `json:"stored_size"` // as stored
-	Storage    string            `json:"storage"`     // inline (in the catalog database) or file
+	Size       int64             `json:"size"`              // uncompressed
+	StoredSize int64             `json:"stored_size"`       // as stored
+	Storage    string            `json:"storage"`           // inline (in the catalog database) or file
+	Backend    string            `json:"backend,omitempty"` // of a file: the backend holding it
 	Gzip       bool              `json:"gzip"`
 	LastPut    time.Time         `json:"last_put"`
 	Labels     map[string]string `json:"labels"`
@@ -75,12 +76,12 @@ func (s *Store) List(o ListOptions) (ListPage, error) {
 			if err != nil {
 				return false, err
 			}
-			storage := "file"
-			if r.loc == locInline {
-				storage = "inline"
+			e := ObjectEntry{Hash: hash, Size: r.size, StoredSize: r.stored, Storage: "inline",
+				Gzip: r.gzip, LastPut: r.mtime.UTC(), Labels: labels}
+			if r.loc != locInline {
+				e.Storage, e.Backend = "file", s.locName(r.loc)
 			}
-			page.Objects = append(page.Objects, ObjectEntry{Hash: hash, Size: r.size, StoredSize: r.stored,
-				Storage: storage, Gzip: r.gzip, LastPut: r.mtime.UTC(), Labels: labels})
+			page.Objects = append(page.Objects, e)
 			return len(page.Objects) == o.Limit, nil
 		}
 

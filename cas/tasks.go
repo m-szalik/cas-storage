@@ -10,7 +10,8 @@ import (
 
 // TaskStatus is a background task of a store (compress-existing,
 // collect-orphans) or a backup being written. A store keeps its running
-// tasks and the last finished run of each name, in memory.
+// tasks and, of each name with none running, the last finished run, in
+// memory.
 type TaskStatus struct {
 	Name     string     `json:"name"`
 	State    string     `json:"state"` // running, paused, done, failed or cancelled
@@ -37,13 +38,25 @@ type task struct {
 	st *TaskStatus
 }
 
-// start adds a running task.
+// start adds a running task, in place of the finished runs of its name.
 func (t *tasks) start(name, detail string, total int64) *task {
 	st := &TaskStatus{Name: name, State: "running", Detail: detail, Started: time.Now().UTC(), Total: total}
 	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.drop(name, nil)
 	t.list = append(t.list, st)
-	t.mu.Unlock()
 	return &task{t, st}
+}
+
+// drop removes the finished runs of name except keep.
+func (t *tasks) drop(name string, keep *TaskStatus) {
+	var list []*TaskStatus
+	for _, st := range t.list {
+		if st == keep || st.Finished == nil || st.Name != name {
+			list = append(list, st)
+		}
+	}
+	t.list = list
 }
 
 // update changes the task's counters.
@@ -68,13 +81,7 @@ func (k *task) end(err error) {
 	default:
 		k.st.State, k.st.Error = "failed", err.Error()
 	}
-	var list []*TaskStatus
-	for _, st := range k.t.list {
-		if st == k.st || st.Finished == nil || st.Name != k.st.Name {
-			list = append(list, st)
-		}
-	}
-	k.t.list = list
+	k.t.drop(k.st.Name, k.st)
 }
 
 // snapshot answers a copy of the tasks, in the order they started.

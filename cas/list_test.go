@@ -52,7 +52,7 @@ func TestList(t *testing.T) {
 	var inline, file bool
 	for _, e := range entries {
 		inline = inline || e.Storage == "inline"
-		file = file || e.Storage == "file"
+		file = file || (e.Storage == "file" && e.Backend == LocalBackend)
 		if e.Labels["even"] != "yes" || e.Size == 0 || e.StoredSize == 0 || e.LastPut.IsZero() {
 			t.Fatalf("entry = %+v", e)
 		}

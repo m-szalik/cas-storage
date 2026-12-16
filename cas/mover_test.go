@@ -311,3 +311,16 @@ func TestRateLimiter(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestListShowsBackend(t *testing.T) {
+	s, _, _ := moverStore(t, filepath.Join(t.TempDir(), "ns"))
+	h, _, _, _ := s.Put(bytes.NewReader(bytes.Repeat([]byte("x"), 100<<10)))
+	_ = s.SetLabel(h, "tier", "archive")
+	if err := s.moveAll(context.Background(), slog.New(slog.DiscardHandler)); err != nil {
+		t.Fatal(err)
+	}
+	page, err := s.List(ListOptions{})
+	if err != nil || len(page.Objects) != 1 || page.Objects[0].Storage != "file" || page.Objects[0].Backend != "archive" {
+		t.Fatalf("List = %+v, %v", page.Objects, err)
+	}
+}

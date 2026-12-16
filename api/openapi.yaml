@@ -630,6 +630,9 @@ components:
           type: string
           enum: [inline, file]
           description: In the catalog database, or a file of its own.
+        backend:
+          type: string
+          description: Of a file, the backend holding it (`local` or a configured one).
         gzip:
           type: boolean
         last_put:

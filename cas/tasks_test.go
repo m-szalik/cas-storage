@@ -54,7 +54,7 @@ func TestTasks(t *testing.T) {
 	k := s.tasks.start("backup", "full", 4)
 	k.update(func(st *TaskStatus) { st.Items = 1 })
 	st, _ := s.Status("ns", false)
-	if n := len(st.Tasks); n != 3 || st.Tasks[2].State != "running" {
+	if n := len(st.Tasks); n != 2 || st.Tasks[1].State != "running" { // the cancelled backup replaced
 		t.Fatalf("status tasks = %+v", st.Tasks)
 	}
 	var out strings.Builder
