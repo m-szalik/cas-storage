@@ -25,8 +25,19 @@ jobs:
       - uses: azure/setup-helm@v5
       - run: helm lint deploy/helm/cas-storage --strict
 
+  lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          # golangci-lint needs a newer Go than go.mod asks for.
+          go-version: stable
+      - uses: go-task/setup-task@v2
+      - run: task lint
+
   image:
-    needs: test
+    needs: [test, lint]
     runs-on: ubuntu-latest
     permissions:
       contents: read
