@@ -63,6 +63,8 @@ Helm chart are documented here. The format follows
 - `GET` and `HEAD /objects/{hash}` answer `503` with `Retry-After: 30`
   (instead of `500`) while the `s3` or `cas` backend holding the object, and
   every copy of it, does not answer (network, timeout, `429`, `5xx`).
+  `PUT /objects` and `POST /restore` answer the same while the backend new
+  objects go to does not answer and has no `fallback` (or it fails too).
 - `cas_backend_objects` counts mirror copies too.
 - Downgrade: a record without mirror copies keeps the 0.5.0 format, so an
   older version opens a database without copies (it ignores the fallback

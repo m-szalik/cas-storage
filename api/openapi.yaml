@@ -93,6 +93,8 @@ paths:
                 type: string
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/BackendUnavailable"
     get:
       tags: [labels]
       operationId: findByLabels
@@ -562,6 +564,8 @@ paths:
                 type: string
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/BackendUnavailable"
 
   /status:
     get:
@@ -1089,8 +1093,10 @@ components:
             type: string
     BackendUnavailable:
       description: |
-        The backend holding the object (an `s3` or `cas` one), and every
-        copy of it, does not answer now (network, timeout, `429`, `5xx`).
+        A backend does not answer now (network, timeout, `429`, `5xx`): for
+        a read the `s3` or `cas` backend holding the object and every copy
+        of it; for a write the backend new objects go to, when it has no
+        fallback (or the fallback fails too).
       headers:
         Retry-After:
           description: Seconds to wait before asking again.

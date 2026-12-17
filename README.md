@@ -24,7 +24,7 @@ only.
 
 | Method | Path | Permission | Result |
 |---|---|---|---|
-| `PUT` | `/objects` | `CREATE` | stores the request body; `201` new / `200` already present; JSON `{"hash","size","existed"}`, `Location: /objects/<hash>`; `413` over the namespace's `max_upload_size` |
+| `PUT` | `/objects` | `CREATE` | stores the request body; `201` new / `200` already present; JSON `{"hash","size","existed"}`, `Location: /objects/<hash>`; `413` over the namespace's `max_upload_size`; `503` with `Retry-After: 30` while the backend new objects go to does not answer and has no `fallback` |
 | `GET` | `/objects/{hash}` | `READ` | streams the object (Range and conditional requests supported); `404` if absent; `503` with `Retry-After: 30` while the backend holding it (and every copy) does not answer |
 | `HEAD` | `/objects/{hash}` | `READ` | existence and size; `503` as `GET` |
 | `DELETE` | `/objects/{hash}?unused_before=<RFC 3339>` | `DELETE` | only with `STORAGE_ALLOW_DELETE=true`: removes the object (and its labels) unless it was put at or after that time; `200 {"size","deleted"}`, `404` if absent |
@@ -35,7 +35,7 @@ only.
 | `GET` | `/objects?label=k=v&label=k2` | `READ` | `200 {"hashes":[...]}`, sorted: objects carrying every given label (`label=k` matches any value); at least one `label` required |
 | `GET` | `/list?label=..&unused_before=..&after=<hash>&limit=1000` | `READ` | `200 {"objects":[...],"next":"<hash>"}`: a page of objects in hash order with their metadata (size, stored size, inline or file and its backend, gzip, last put, labels), all or filtered by labels and last put; pass `next` as `after` (absent on the last page); `limit` 1–10000 |
 | `GET` | `/backup?since=<token>&blobs=false` | `BACKUP` | tar stream of the namespace: full, or incremental since the token of an earlier backup (see [Backup](#backup)); `X-Backup-Token` is the next `since`; `410` for a token too old |
-| `POST` | `/restore?prev=<token>` | `RESTORE` | applies a backup (the tar body, no size limit) to the namespace, syncing once (see [Backup](#backup)); `200 {"manifest","objects","new","labels","deleted"}` when durable; `400` not a valid backup, `409` refused (a chain not following `prev`, deletions on a server not allowing them, labels of an absent object, a restore running) |
+| `POST` | `/restore?prev=<token>` | `RESTORE` | applies a backup (the tar body, no size limit) to the namespace, syncing once (see [Backup](#backup)); `200 {"manifest","objects","new","labels","deleted"}` when durable; `400` not a valid backup, `409` refused (a chain not following `prev`, deletions on a server not allowing them, labels of an absent object, a restore running); `503` as `PUT /objects` |
 | `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size and free pages, change log, last orphan collection, volume, settings, tasks (background compression, orphan collection, backups and restores: running ones with their progress, and the last finished run of each) |
 | `GET` | `/metrics` | `STATUS` | Prometheus text: the namespace's and the instance-wide metrics (all namespaces without a key on `METRICS_ADDR`) |
 | `GET` | `/healthz` | none | liveness |
@@ -410,7 +410,9 @@ namespaces:
 14. Fallback: `fallback` of a backend names the backend new objects (`PUT
    /objects`, `POST /restore`) go to while it fails to take them: any error
    but a refusal of that object (network, TLS, timeout, `5xx`, `min_free`).
-   After a failure new objects skip it for 30 seconds. Each backend with a
+   After a failure new objects skip it for 30 seconds. Without a fallback
+   (or when the fallback fails too) a write to an `s3` or `cas` backend that
+   does not answer gets `503` with `Retry-After: 30`. Each backend with a
    fallback has a replicator `fallback:<backend>` that moves those objects
    where they belong once the backend takes objects again. When the fallback
    is also a replicator's target, the object stays there as its copy. The

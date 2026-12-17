@@ -662,3 +662,73 @@ func TestUnavailableIf(t *testing.T) {
 		}
 	}
 }
+
+// A write (PUT /objects, POST /restore) to a backend that does not answer,
+// without a fallback, is 503 with Retry-After; with a fallback it succeeds.
+func TestWriteUnavailableBackend(t *testing.T) {
+	for _, kind := range []string{"s3", "cas"} {
+		for _, fallback := range []string{"", LocalBackend} {
+			t.Run(kind+"/fallback="+fallback, func(t *testing.T) {
+				target := s3Target(t, "remote")
+				if kind == "cas" {
+					target = casTarget(t, "remote")
+				}
+				target.spec.Fallback = fallback
+				s, err := Open(filepath.Join(t.TempDir(), "ns"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = s.Close() })
+				s.InlineMaxSize = 0
+				if err := s.SetBackends([]BackendSpec{target.spec}, "remote", nil, nil); err != nil {
+					t.Fatal(err)
+				}
+				srv := Handler(testAuth(s), slog.New(slog.DiscardHandler), false)
+				send := func(method, path, body string) *http.Response {
+					req := httptest.NewRequestWithContext(context.Background(), method, path, strings.NewReader(body))
+					req.Header.Set("X-API-Key", testKey)
+					w := httptest.NewRecorder()
+					srv.ServeHTTP(w, req)
+					return w.Result()
+				}
+				src, err := Open(t.TempDir())
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = src.Close() })
+				src.InlineMaxSize = 0
+				_, _, _, _ = src.Put(strings.NewReader("restored while the backend is down"))
+				backup, _ := backupOf(t, src, "")
+
+				for i, fail := range []func(){
+					func() { target.server.fail(flaky503, 0) },
+					func() { target.server.fail(flakyReset, 0) },
+					target.server.stop,
+				} {
+					fail()
+					resp := send(http.MethodPut, "/objects", fmt.Sprintf("new object %d", i))
+					if fallback == "" {
+						if resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get("Retry-After") != "30" {
+							t.Fatalf("PUT %d without a fallback = %d, Retry-After %q", i, resp.StatusCode, resp.Header.Get("Retry-After"))
+						}
+					} else if resp.StatusCode != http.StatusCreated {
+						t.Fatalf("PUT %d with a fallback = %d", i, resp.StatusCode)
+					}
+				}
+				resp := send(http.MethodPost, "/restore", string(backup))
+				want := http.StatusOK
+				if fallback == "" {
+					want = http.StatusServiceUnavailable
+				}
+				if resp.StatusCode != want {
+					t.Fatalf("restore = %d, want %d", resp.StatusCode, want)
+				}
+				target.server.fail(flakyUp, 0)
+				target.server.start()
+				if resp := send(http.MethodPut, "/objects", "after recovery"); resp.StatusCode != http.StatusCreated {
+					t.Fatalf("PUT after recovery = %d", resp.StatusCode)
+				}
+			})
+		}
+	}
+}

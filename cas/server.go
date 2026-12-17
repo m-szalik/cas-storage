@@ -148,6 +148,9 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 			http.Error(w, "object too large", http.StatusRequestEntityTooLarge)
 			return
 		}
+		if backendUnavailable(w, log, "put object", accessOf(r).namespace, err) {
+			return
+		}
 		if err != nil {
 			log.Error("put object", "namespace", accessOf(r).namespace, "err", err)
 			http.Error(w, "store failed", http.StatusInternalServerError)
@@ -171,11 +174,7 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 				http.NotFound(w, r)
 				return
 			}
-			if errors.Is(err, ErrUnavailable) {
-				log.Warn("open object", "namespace", accessOf(r).namespace, "hash", hash, "err", err)
-				// As long as new objects skip a backend that failed.
-				w.Header().Set("Retry-After", strconv.Itoa(int(unavailableFor/time.Second)))
-				http.Error(w, "backend unavailable, try again later", http.StatusServiceUnavailable)
+			if backendUnavailable(w, log, "open object", accessOf(r).namespace, err, "hash", hash) {
 				return
 			}
 			log.Error("open object", "namespace", accessOf(r).namespace, "hash", hash, "err", err)
@@ -341,6 +340,8 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 		case errors.Is(err, ErrRestoreRefused):
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
+		case backendUnavailable(w, log, "restore", ns, err):
+			return
 		case err != nil:
 			log.Error("restore", "namespace", ns, "err", err)
 			http.Error(w, "restore failed: "+err.Error(), http.StatusInternalServerError)
@@ -378,6 +379,21 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 	})
 	root.Handle("/", withAuth(mux, auth))
 	return withLogging(root, log, auth.metrics())
+}
+
+// backendUnavailable answers 503 with Retry-After when err is a backend that
+// does not answer (ErrUnavailable: network, timeout, 429, 5xx; for a write,
+// one without a fallback, or whose fallback failed too), and reports whether
+// it did.
+func backendUnavailable(w http.ResponseWriter, log *slog.Logger, op, namespace string, err error, attrs ...any) bool {
+	if !errors.Is(err, ErrUnavailable) {
+		return false
+	}
+	log.Warn(op, append([]any{"namespace", namespace, "err", err}, attrs...)...)
+	// As long as new objects skip a backend that failed.
+	w.Header().Set("Retry-After", strconv.Itoa(int(unavailableFor/time.Second)))
+	http.Error(w, "backend unavailable, try again later", http.StatusServiceUnavailable)
+	return true
 }
 
 // labelError answers err (nil: nothing) as 404, 400 or 500 and reports
