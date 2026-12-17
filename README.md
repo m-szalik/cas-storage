@@ -1,6 +1,6 @@
 <p align="center"><img src="docs/logo.svg" alt="cas-storage logo" width="128"></p>
 
-# cas-storage: Content-Addressable Storage
+# CAS: Content-Addressable Storage
 
 [![publish](https://github.com/m-szalik/cas-storage/actions/workflows/publish.yml/badge.svg?branch=master)](https://github.com/m-szalik/cas-storage/actions/workflows/publish.yml)
 [![Release](https://img.shields.io/github/v/release/m-szalik/cas-storage)](https://github.com/m-szalik/cas-storage/releases/latest)
