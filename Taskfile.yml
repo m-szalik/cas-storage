@@ -33,6 +33,13 @@ tasks:
     cmds:
       - '{{.GO}} test ./...'
 
+  test:cover:
+    desc: Run the tests with coverage, write coverage.out and coverage.html
+    cmds:
+      - '{{.GO}} test -race -covermode=atomic -coverprofile=coverage.out ./...'
+      - '{{.GO}} tool cover -html=coverage.out -o coverage.html'
+      - '{{.GO}} tool cover -func=coverage.out | tail -1'
+
   build:
     desc: Build bin/cas-storage and bin/cascli
     cmds:

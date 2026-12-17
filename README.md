@@ -3,6 +3,7 @@
 # CAS: Content-Addressable Storage
 
 [![publish](https://github.com/m-szalik/cas-storage/actions/workflows/publish.yml/badge.svg?branch=master)](https://github.com/m-szalik/cas-storage/actions/workflows/publish.yml)
+[![Coverage](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/m-szalik/cas-storage/badges/coverage.json)](https://github.com/m-szalik/cas-storage/actions/workflows/publish.yml?query=branch%3Amaster)
 [![Release](https://img.shields.io/github/v/release/m-szalik/cas-storage)](https://github.com/m-szalik/cas-storage/releases/latest)
 [![Go](https://img.shields.io/github/go-mod/go-version/m-szalik/cas-storage)](go.mod)
 [![Go Reference](https://pkg.go.dev/badge/github.com/m-szalik/cas-storage/client.svg)](https://pkg.go.dev/github.com/m-szalik/cas-storage/client)
