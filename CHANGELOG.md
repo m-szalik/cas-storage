@@ -7,6 +7,8 @@ Helm chart are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-17
+
 ### Added
 
 - Migrations: a version that changes the format of `store.db` brings
@@ -43,8 +45,9 @@ Helm chart are documented here. The format follows
 - Each replicator has a persistent queue (bucket `pending`) and its own
   worker; `/status` and `cascli status` always list it as a task
   `replicator` with its state (`in_sync`, `working`, `failing` with since
-  when, why and next retry: after 10 s, doubling up to 5 minutes), pending objects, lag and work done. Metrics
-  `cas_replicator_*` per replicator, a REPLICATOR table in `cascli metrics`.
+  when, why and next retry: after 10 s, doubling up to 5 minutes), pending
+  objects, lag and work done. Metrics `cas_replicator_*` per replicator, a
+  REPLICATOR table in `cascli metrics`.
 - `/status` and `cascli status`: mirror copies, objects on a fallback, a
   backend's fallback and whether it is unavailable; list entries carry
   `mirrors` and `fallback`. Metrics `cas_mirror_copies`,
@@ -206,7 +209,8 @@ Helm chart are documented here. The format follows
   `cas-storage` archives attached to the GitHub Release.
 - MIT license.
 
-[Unreleased]: https://github.com/m-szalik/cas-storage/compare/v0.5.0...HEAD
+[Unreleased]: https://github.com/m-szalik/cas-storage/compare/v0.6.0...HEAD
+[0.6.0]: https://github.com/m-szalik/cas-storage/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/m-szalik/cas-storage/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/m-szalik/cas-storage/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/m-szalik/cas-storage/compare/v0.3.0...v0.4.0
