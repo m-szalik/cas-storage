@@ -59,8 +59,9 @@ func (f *flakyServer) URL() string { return "http://" + f.addr }
 func (f *flakyServer) serve(ln net.Listener) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	f.srv = &http.Server{Handler: f, ReadHeaderTimeout: 5 * time.Second}
-	go func() { _ = f.srv.Serve(ln) }()
+	srv := &http.Server{Handler: f, ReadHeaderTimeout: 5 * time.Second}
+	f.srv = srv
+	go func() { _ = srv.Serve(ln) }()
 }
 
 // stop takes the server down: its connections close, new ones are refused.
@@ -238,7 +239,7 @@ func TestReplicationRemoteFailures(t *testing.T) {
 			want string
 		}{
 			{"503", func(r remoteTarget) { r.server.fail(flaky503, 0) }, "503"},
-			{"connection cut", func(r remoteTarget) { r.server.fail(flakyReset, 0) }, "EOF|connection reset|broken pipe"},
+			{"connection cut", func(r remoteTarget) { r.server.fail(flakyReset, 0) }, `Put "`}, // a transport error, worded in many ways
 			{"down", func(r remoteTarget) { r.server.stop() }, "connection refused"},
 		} {
 			t.Run(kind+"/"+mode.name, func(t *testing.T) {

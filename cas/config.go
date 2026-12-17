@@ -2,6 +2,7 @@ package cas
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"crypto/tls"
@@ -9,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -169,6 +171,8 @@ type Auth struct {
 	// at start); see Store.RunMover.
 	MoveScanInterval time.Duration
 	keys             map[[sha256.Size]byte]*access
+	// prepare finishes a namespace once its store is prepared (Prepare).
+	prepare map[string]func() error
 
 	metricsOnce sync.Once
 	reqMetrics  *requestMetrics
@@ -185,15 +189,9 @@ type access struct {
 // LoadConfig reads the YAML file at path and opens its namespaces (see
 // Config.Open). A missing file returns an error matching fs.ErrNotExist.
 func LoadConfig(path, storageDir string, compress bool) (*Auth, error) {
-	data, err := os.ReadFile(path)
+	cfg, err := ReadConfig(path)
 	if err != nil {
 		return nil, err
-	}
-	var cfg Config
-	dec := yaml.NewDecoder(bytes.NewReader(data))
-	dec.KnownFields(true)
-	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
-		return nil, fmt.Errorf("cas: config %s: %w", path, err)
 	}
 	auth, err := cfg.Open(storageDir, compress)
 	if err != nil {
@@ -202,9 +200,41 @@ func LoadConfig(path, storageDir string, compress bool) (*Auth, error) {
 	return auth, nil
 }
 
+// ReadConfig reads the configuration file at path (unknown keys are errors).
+func ReadConfig(path string) (Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return Config{}, err
+	}
+	var cfg Config
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	dec.KnownFields(true)
+	if err := dec.Decode(&cfg); err != nil && !errors.Is(err, io.EOF) {
+		return Config{}, fmt.Errorf("cas: config %s: %w", path, err)
+	}
+	return cfg, nil
+}
+
 // Open validates the configuration and opens one Store per namespace,
-// defaulting a namespace's path to <storageDir>/<name>.
+// defaulting a namespace's path to <storageDir>/<name>, ready to serve:
+// OpenDeferred, then Prepare.
 func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
+	auth, err := c.OpenDeferred(storageDir, compress)
+	if err != nil {
+		return nil, err
+	}
+	if err := auth.Prepare(context.Background(), slog.Default(), nil); err != nil {
+		_ = auth.Close()
+		return nil, err
+	}
+	return auth, nil
+}
+
+// OpenDeferred validates the configuration and opens the database of every
+// namespace (refusing one written by a later version), quickly; the stores
+// are not ready to serve (only their status, with what is being done) until
+// Prepare has migrated and counted them.
+func (c Config) OpenDeferred(storageDir string, compress bool) (*Auth, error) {
 	paths := map[string]string{} // cleaned absolute path -> namespace
 	roots := map[string]string{} // namespace -> root
 	maxUpload := DefaultMaxUploadSize
@@ -334,6 +364,7 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 	limiter := NewRateLimiter(limit)
 
 	auth := &Auth{Namespaces: map[string]*Store{}, keys: map[[sha256.Size]byte]*access{},
+		prepare:          map[string]func() error{},
 		MoveScanInterval: DefaultMoveScanInterval}
 	if c.Mover.ScanInterval != nil {
 		auth.MoveScanInterval = *c.Mover.ScanInterval
@@ -364,11 +395,17 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 	}
 
 	for name, root := range roots {
-		s, err := Open(root)
+		blobs, err := NewFSBackend(filepath.Join(root, "objects"))
 		if err != nil {
 			_ = auth.Close()
 			return nil, fmt.Errorf("namespace %s: %w", name, err)
 		}
+		s, err := openStore(root, blobs)
+		if err != nil {
+			_ = auth.Close()
+			return nil, fmt.Errorf("namespace %s: %w", name, err)
+		}
+		s.starting.Store(true)
 		s.Compress = compress
 		s.MaxUploadSize = int64(maxUpload)
 		ns := c.Namespaces[name]
@@ -381,10 +418,7 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 		}
 		s.limiter = limiter
 		auth.Namespaces[name] = s
-		if err := c.setBackends(s, name, ns); err != nil {
-			_ = auth.Close()
-			return nil, fmt.Errorf("namespace %s: %w", name, err)
-		}
+		auth.prepare[name] = func() error { return c.setBackends(s, name, ns) }
 	}
 	for _, a := range auth.keys {
 		a.store = auth.Namespaces[a.namespace]
@@ -471,6 +505,42 @@ func backendTLS(caFile string, insecure bool) (*tls.Config, error) {
 func within(path, dir string) bool {
 	rel, err := filepath.Rel(dir, path)
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// Prepare makes every namespace ready to serve, all at once: runs the
+// migrations and conversions its database needs, counts its objects and
+// gives it its backends. ready (when not nil) is called for each namespace
+// as it becomes ready. It answers once all are done, with the errors of
+// those that failed.
+func (a *Auth) Prepare(ctx context.Context, log *slog.Logger, ready func(name string, s *Store)) error {
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	var errs []error
+	for name, s := range a.Namespaces {
+		setBackends := a.prepare[name]
+		if setBackends == nil {
+			continue // prepared already
+		}
+		wg.Go(func() {
+			err := s.prepare(ctx, log.With("namespace", name))
+			if err == nil {
+				err = setBackends()
+			}
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("namespace %s: %w", name, err))
+				mu.Unlock()
+				return
+			}
+			s.starting.Store(false)
+			if ready != nil {
+				ready(name, s)
+			}
+		})
+	}
+	wg.Wait()
+	clear(a.prepare)
+	return errors.Join(errs...)
 }
 
 // Close closes the stores of all namespaces.

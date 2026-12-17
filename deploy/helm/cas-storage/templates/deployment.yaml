@@ -81,8 +81,8 @@ spec:
             - name: backend-{{ .name }}
               mountPath: /mnt/{{ .name }}
             {{- end }}
-          # The first start after an upgrade builds the catalog before the
-          # server listens: allow it up to 15 minutes.
+          # /healthz answers once the server listens; migrations run after
+          # that (namespaces answer 503 until ready, /status shows them).
           startupProbe:
             httpGet:
               path: /healthz

@@ -174,6 +174,11 @@ func (s *Store) openDB(root string) error {
 		return fmt.Errorf("cas: open %s: %w", path, err)
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
+		// Before anything is written: a later version's database is refused.
+		fresh := tx.Bucket(metaBucket) == nil
+		if err := checkSchema(tx.Bucket(metaBucket)); err != nil {
+			return err
+		}
 		for _, b := range [][]byte{labelsBucket, indexBucket, objectsBucket, blobsBucket, metaBucket} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
@@ -183,6 +188,13 @@ func (s *Store) openDB(root string) error {
 			return err
 		}
 		meta := tx.Bucket(metaBucket)
+		if fresh {
+			// Built by this version (also from the blobs of a store from
+			// before the catalog): nothing to migrate.
+			if err := putSchema(meta, latestSchema()); err != nil {
+				return err
+			}
+		}
 		s.wasClean = meta.Get(metaClean) != nil
 		return meta.Delete(metaClean)
 	})
@@ -216,7 +228,7 @@ func (s *Store) Close() error {
 // from before the catalog (or a new, empty one). Both forms of one object
 // (a crash inside an earlier compression) keep the gzip one. It is safe to
 // stop: the catalog counts as complete only after its last commit.
-func (s *Store) buildCatalog() error {
+func (s *Store) buildCatalog(ctx context.Context, step func(string) *task) error {
 	var done bool
 	if err := s.db.View(func(tx *bolt.Tx) error {
 		done = tx.Bucket(metaBucket).Get(metaCatalog) != nil
@@ -224,6 +236,7 @@ func (s *Store) buildCatalog() error {
 	}); err != nil || done {
 		return err
 	}
+	var k *task // a task only when there are blobs to catalog
 
 	type entry struct {
 		hash string
@@ -258,7 +271,7 @@ func (s *Store) buildCatalog() error {
 		return err
 	}
 	local := s.backends[locLocal].Backend
-	err := local.Walk(context.Background(), func(b Blob, info BlobInfo) error {
+	err := local.Walk(ctx, func(b Blob, info BlobInfo) error {
 		rec := record{loc: locLocal, gzip: b.Gzip, size: info.Size, stored: info.Size, mtime: info.ModTime}
 		if b.Gzip {
 			n, err := s.gzipBlobSize(b, info.Size)
@@ -268,6 +281,10 @@ func (s *Store) buildCatalog() error {
 			rec.size = n
 		}
 		batch = append(batch, entry{b.Hash, rec})
+		if k == nil {
+			k = step("build catalog")
+		}
+		k.update(func(st *TaskStatus) { st.Affected++; st.Bytes += info.Size })
 		if blobs++; blobs == 1 {
 			log.Info("building the catalog from the blobs")
 		} else if time.Since(lastLog) >= 10*time.Second {

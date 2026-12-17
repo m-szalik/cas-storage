@@ -9,6 +9,16 @@ Helm chart are documented here. The format follows
 
 ### Added
 
+- Migrations: a version that changes the format of `store.db` brings
+  numbered migrations; the database records the last one applied (`meta`
+  key `schema`), and at start every later one runs, in order, after a copy
+  of `store.db` to `store.db.pre-<schema>` (removed at the next start with
+  nothing to migrate). A database of a later schema (a downgrade) is refused
+  before anything is written. No migration yet: databases of 0.5.0 are at
+  schema 0.
+- `/status` and `cascli status`: the state of the namespace (`ready`,
+  `starting`), the free pages of `store.db` (`database_free_bytes`; the file
+  never shrinks). Metrics `cas_namespace_ready`, `cas_database_free_bytes`.
 - Metrics per backend: operations by result and their duration, bytes read
   and written (`cas_backend_operations_total`,
   `cas_backend_operation_duration_seconds`, `cas_backend_read_bytes_total`,
@@ -42,6 +52,14 @@ Helm chart are documented here. The format follows
 
 ### Changed
 
+- The server listens at once; each namespace gets ready (migrations, the
+  catalog built for a store from before it, label files imported, objects
+  counted) in the background, shown as the task `migrate`, answering `503`
+  with `Retry-After: 10` (but `/status`, `/metrics`) until then. A namespace
+  that fails to get ready still stops the server.
+- Objects moved inline after `inline_max_size` grew: in the background, as
+  the task `move-inline`, and only when the value changed since it last ran
+  (it was before the server listened, at every start).
 - `GET` and `HEAD /objects/{hash}` answer `503` with `Retry-After: 30`
   (instead of `500`) while the `s3` or `cas` backend holding the object, and
   every copy of it, does not answer (network, timeout, `429`, `5xx`).

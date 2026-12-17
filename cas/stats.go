@@ -102,6 +102,10 @@ func (s *Store) countObjects() error {
 // NamespaceStatus is what /status tells about the key's namespace.
 type NamespaceStatus struct {
 	Namespace string `json:"namespace"`
+	// State is "ready", or "starting" while the store is migrated and its
+	// objects counted: then only DatabaseBytes, DatabaseFreeBytes, Settings
+	// and Tasks are filled in.
+	State   string `json:"state"`
 	Objects   struct {
 		Count       int64 `json:"count"`
 		Bytes       int64 `json:"bytes"`        // uncompressed
@@ -114,6 +118,9 @@ type NamespaceStatus struct {
 		Fallback    int64 `json:"fallback"` // on a fallback backend, waiting for theirs
 	} `json:"objects"`
 	DatabaseBytes int64 `json:"database_bytes"`
+	// DatabaseFreeBytes of DatabaseBytes are free pages, reused by later
+	// writes (the file never shrinks; compacting it offline would).
+	DatabaseFreeBytes int64 `json:"database_free_bytes"`
 	ChangeLog     struct {
 		Entries int64      `json:"entries"`
 		Oldest  *time.Time `json:"oldest,omitempty"`
@@ -183,7 +190,19 @@ func (s *Store) Status(namespace string, allowDelete bool) (NamespaceStatus, err
 // bucket (labelled objects, change-log entries).
 func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatus, error) {
 	var st NamespaceStatus
-	st.Namespace = namespace
+	st.Namespace, st.State = namespace, "ready"
+	st.Settings = Settings{Compress: s.Compress, AllowDelete: allowDelete,
+		InlineMaxSize: s.InlineMaxSize, MaxUploadSize: s.MaxUploadSize}
+	st.DatabaseFreeBytes = int64(s.db.Stats().FreeAlloc)
+	if s.starting.Load() {
+		st.State = "starting"
+		err := s.db.View(func(tx *bolt.Tx) error {
+			st.DatabaseBytes = tx.Size()
+			return nil
+		})
+		st.Tasks = s.tasks.snapshot()
+		return st, err
+	}
 	s.counts.mu.Lock()
 	c := &s.counts
 	st.Objects.Count, st.Objects.Bytes, st.Objects.Gzip = c.objects, c.bytes, c.gzip
@@ -229,8 +248,6 @@ func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatu
 	if total, free, ok := volumeOf(s.root); ok {
 		st.Volume = &Volume{TotalBytes: total, FreeBytes: free}
 	}
-	st.Settings = Settings{Compress: s.Compress, AllowDelete: allowDelete,
-		InlineMaxSize: s.InlineMaxSize, MaxUploadSize: s.MaxUploadSize}
 	st.Tasks = append(s.tasks.snapshot(), s.replicatorTasks()...)
 	return st, err
 }

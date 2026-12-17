@@ -16,8 +16,11 @@ Every request except `GET /healthz` needs an API key, sent as
 `X-API-Key: <key>` or `Authorization: Bearer <key>`. A key belongs to one
 namespace and carries permissions (see [Configuration](#configuration));
 a missing or unknown key gets `401` (with `WWW-Authenticate: Bearer`), a key
-without the route's permission gets `403`. All other responses are as
-before; every route works on the key's namespace only.
+without the route's permission gets `403`. While the key's namespace starts
+(see [Start, upgrades and migrations](#start-upgrades-and-migrations)) every
+route but `/status` and `/metrics` answers `503` with `Retry-After: 10`. All
+other responses are as before; every route works on the key's namespace
+only.
 
 | Method | Path | Permission | Result |
 |---|---|---|---|
@@ -33,7 +36,7 @@ before; every route works on the key's namespace only.
 | `GET` | `/list?label=..&unused_before=..&after=<hash>&limit=1000` | `READ` | `200 {"objects":[...],"next":"<hash>"}`: a page of objects in hash order with their metadata (size, stored size, inline or file and its backend, gzip, last put, labels), all or filtered by labels and last put; pass `next` as `after` (absent on the last page); `limit` 1–10000 |
 | `GET` | `/backup?since=<token>&blobs=false` | `BACKUP` | tar stream of the namespace: full, or incremental since the token of an earlier backup (see [Backup](#backup)); `X-Backup-Token` is the next `since`; `410` for a token too old |
 | `POST` | `/restore?prev=<token>` | `RESTORE` | applies a backup (the tar body, no size limit) to the namespace, syncing once (see [Backup](#backup)); `200 {"manifest","objects","new","labels","deleted"}` when durable; `400` not a valid backup, `409` refused (a chain not following `prev`, deletions on a server not allowing them, labels of an absent object, a restore running) |
-| `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size, change log, last orphan collection, volume, settings, tasks (background compression, orphan collection, backups and restores: running ones with their progress, and the last finished run of each) |
+| `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size and free pages, change log, last orphan collection, volume, settings, tasks (background compression, orphan collection, backups and restores: running ones with their progress, and the last finished run of each) |
 | `GET` | `/metrics` | `STATUS` | Prometheus text: the namespace's and the instance-wide metrics (all namespaces without a key on `METRICS_ADDR`) |
 | `GET` | `/healthz` | none | liveness |
 
@@ -85,16 +88,44 @@ catalog and labels kept under `<root>` whatever the provider.
    index bucket (`key\0value\0hash`) that the search scans by prefix.
    Concurrent changes share one commit.
 
-### Upgrading from a version without the catalog
+### Start, upgrades and migrations
 
-At the first start the database of earlier versions, `<root>/labels.db`, is
-renamed to `<root>/store.db` and the catalog is built from the files in
-`<root>/objects` (size and last-put time from each file); the server starts
-listening only when that is done. Label files of the even earlier
-`<root>/labels/ab/cd/<hash>.json` layout are imported and removed.
-Then, still before listening, the objects small enough to be kept inline move
-into the database (also after `inline_max_size` grows). When it shrinks, the
-mover moves the larger ones out to the default backend, in the background.
+The server listens at once. Each namespace then gets ready on its own: it is
+migrated (below) and its objects are counted. Until it is ready it answers
+`GET /status` (`"state": "starting"`, with the task `migrate` and its
+progress) and `GET /metrics` (`cas_namespace_ready` 0), and `503` with
+`Retry-After: 10` to everything else. A namespace that fails to get ready
+stops the server (the error is logged); `/healthz` answers as soon as the
+server listens.
+
+1. Migrations: when a version changes the format of `store.db`, it brings a
+   numbered migration. The database records the number of the last one
+   applied (its schema, `meta` key `schema`; versions up to 0.5.0: none, 0).
+   At start every migration past it runs, in order (from version 3 to
+   version 10: those of 4 to 10), shown as the task `migrate` (`2/5: <name>`).
+   A version that changes nothing runs nothing. A new database starts at the
+   latest schema.
+2. Before the first migration of a start, `store.db` is copied to
+   `<root>/store.db.pre-<schema>`: the way back to the previous version
+   (writes since are not in it). The copies are removed at the next start
+   with nothing to migrate.
+3. A database of a later schema than the version knows (a downgrade) is
+   refused at start, before anything is written to it.
+4. From a version without the catalog: the database of earlier versions,
+   `<root>/labels.db`, is renamed to `<root>/store.db` and the catalog is
+   built from the files in `<root>/objects` (size and last-put time from each
+   file); label files of the even earlier `<root>/labels/ab/cd/<hash>.json`
+   layout are imported and removed. Both show as the task `migrate`.
+5. When `inline_max_size` changed since the last start (or was never
+   recorded), the objects small enough to be kept inline move into the
+   database, in the background while the namespace serves (task
+   `move-inline`). When it shrinks, the mover moves the larger ones out to
+   the default backend.
+6. The status shows the size of `store.db` and how much of it is free pages
+   (`database_free_bytes`, metric `cas_database_free_bytes`): bbolt reuses
+   free pages but never shrinks the file. To get the space back, stop the
+   server and compact it offline (`bbolt compact -o store.db.new store.db`,
+   then move it in place).
 
 ### Backup
 
@@ -255,7 +286,9 @@ keys:
    (powers of 1024). Default `500MB`; `0` means no limit.
 6. `inline_max_size`: objects up to this size are kept in the catalog
    database instead of files, globally and per namespace. Same units, at most
-   `1MiB`. Default `16KiB`; `0` keeps every object as a file.
+   `1MiB`. Default `16KiB`; `0` keeps every object as a file. A change moves
+   the objects in or out of the database, in the background (see
+   [Start, upgrades and migrations](#start-upgrades-and-migrations)).
 
 ### Backends
 
@@ -499,8 +532,9 @@ mounted at `/etc/cas-storage`; replace its placeholder keys), `helm:lint`,
 `backup OUT=<file> [SINCE=<token>]` (with `CAS_URL` and `CAS_API_KEY` set).
 
 The Helm chart sets `fsGroupChangePolicy: OnRootMismatch` (no recursive chown
-of every object at start) and a startup probe allowing 15 minutes for the
-first start after an upgrade, which builds the catalog before listening.
+of every object at start) and a startup probe on `/healthz`, which answers
+as soon as the server listens (migrations run after that, see
+[Start, upgrades and migrations](#start-upgrades-and-migrations)).
 
 ## Helm chart
 

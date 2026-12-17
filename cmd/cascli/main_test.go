@@ -361,6 +361,12 @@ func TestTaskLine(t *testing.T) {
 			"backup             failed     3 objects, 10 B sent, full, took 1m30s, finished 2026-12-16T07:01:30Z: broken pipe"},
 		{cas.TaskStatus{Name: "restore", State: "running", Detail: "full of docs", Started: start, Items: 5, Total: 10, Affected: 4, Bytes: 4096},
 			"restore            running    5/10 objects (50%), 4 new, 4.0 KiB received, full of docs, for 10s"},
+		{cas.TaskStatus{Name: "migrate", State: "running", Detail: "2/3: split records", Started: start, Items: 1, Total: 3, Affected: 40},
+			"migrate            running    1/3 migrations, 40 objects (0 B), 2/3: split records, for 10s"},
+		{cas.TaskStatus{Name: "migrate", State: "done", Detail: "build catalog", Started: start, Finished: &end, Affected: 12, Bytes: 2048},
+			"migrate            done       12 objects (2.0 KiB), build catalog, took 1m30s, finished 2026-12-16T07:01:30Z"},
+		{cas.TaskStatus{Name: "move-inline", State: "done", Detail: "inline_max_size 16.0 KiB", Started: start, Finished: &end, Items: 13, Affected: 2, Bytes: 300},
+			"move-inline        done       13 objects, 2 moved inline (300 B), inline_max_size 16.0 KiB, took 1m30s, finished 2026-12-16T07:01:30Z"},
 		{cas.TaskStatus{Name: "replicator", State: "working", Detail: "videos", Replication: &cas.ReplicationStatus{
 			Replicator: "videos", Kind: "mirror", Target: "cold", Labels: map[string]string{"kind": "video"},
 			Pending: cas.Usage{Count: 3, StoredBytes: 3072}, LagSeconds: 125, Copied: cas.Usage{Count: 7, StoredBytes: 7168},
@@ -562,5 +568,26 @@ func TestCLIReplicator(t *testing.T) {
 	if out := mustRun(t, srv.URL, "", "metrics"); !strings.Contains(out, "NAMESPACE  REPLICATOR  TARGET  STATE    PENDING") ||
 		!strings.Contains(out, "t          everything  copies  working  1") {
 		t.Fatalf("metrics:\n%s", out)
+	}
+}
+
+// A namespace that is starting shows its state, database and tasks only.
+func TestStatusStarting(t *testing.T) {
+	start := time.Date(2026, 12, 17, 8, 0, 0, 0, time.UTC)
+	st := cas.Status{Version: "1.0", Started: start, UptimeSeconds: 20}
+	st.Namespace = cas.NamespaceStatus{Namespace: "docs", State: "starting", DatabaseBytes: 4 << 20, DatabaseFreeBytes: 1 << 20,
+		Tasks: []cas.TaskStatus{{Name: "migrate", State: "running", Detail: "1/2: split records", Started: start, Total: 2, Affected: 5}}}
+	var b strings.Builder
+	if err := printStatus(&b, "http://cas", st); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"state      starting (migrating and counting its objects; only the status is served)",
+		"database   4.0 MiB, 1.0 MiB free (25%)", "tasks      migrate            running    0/2 migrations, 5 objects (0 B), 1/2: split records, for 20s"} {
+		if !strings.Contains(b.String(), want) {
+			t.Errorf("status lacks %q:\n%s", want, b.String())
+		}
+	}
+	if strings.Contains(b.String(), "objects   ") || strings.Contains(b.String(), "backends") {
+		t.Errorf("counts shown while starting:\n%s", b.String())
 	}
 }

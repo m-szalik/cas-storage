@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/binary"
 	"io"
 	"log/slog"
 	"os"
@@ -72,22 +73,54 @@ func gunzip(data []byte) ([]byte, error) {
 	return io.ReadAll(zr)
 }
 
+// metaInline is the InlineMaxSize MoveInline last applied (8 bytes).
+var metaInline = []byte("inline_max_size")
+
 // MoveInline moves the objects stored as blobs that belong inline (small
 // enough for InlineMaxSize, no rule placing them on a backend) into the
-// catalog database and removes their blobs: for objects stored before
-// inlining existed, or before the limit was raised. It runs at start, before
-// the server listens; the mover does the same later (and moves objects out
-// that no longer belong inline). It is safe to stop at any point (a crash
-// leaves the blob as an orphan).
+// catalog database and removes their blobs, as the task "move-inline": for
+// objects stored before inlining existed, or before the limit was raised.
+// It runs only when InlineMaxSize differs from the limit it last applied
+// (none recorded: once), in the background while the store serves; a lower
+// limit needs nothing here, the mover moves the objects out (and the mover's
+// scans also move objects in). It is safe to stop at any point (a crash
+// leaves the blob as an orphan; the limit is recorded only once done).
 func (s *Store) MoveInline(ctx context.Context, log *slog.Logger) error {
-	if s.InlineMaxSize <= 0 {
+	var last int64
+	var known bool
+	if err := s.db.View(func(tx *bolt.Tx) error {
+		if v := tx.Bucket(metaBucket).Get(metaInline); len(v) == 8 {
+			last, known = int64(binary.BigEndian.Uint64(v)), true
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	limit := s.InlineMaxSize
+	if known && last == limit {
 		return nil
 	}
+	if limit > 0 && (!known || limit > last) {
+		if err := s.moveInlineAll(ctx, log, limit); err != nil {
+			return err
+		}
+	}
+	return s.update(func(tx *bolt.Tx) error {
+		return tx.Bucket(metaBucket).Put(metaInline, binary.BigEndian.AppendUint64(nil, uint64(limit)))
+	})
+}
+
+// moveInlineAll moves inline every blob-stored object up to limit that
+// belongs there.
+func (s *Store) moveInlineAll(ctx context.Context, log *slog.Logger, limit int64) (err error) {
+	k := s.tasks.start("move-inline", "inline_max_size "+fmtBytes(limit), 0)
+	defer func() { k.end(err) }()
 	start := time.Now()
 	var moved int
 	var size int64
-	err := s.walkRecords(ctx, func(hash string, rec record) error {
-		if rec.loc == locInline || rec.size > s.InlineMaxSize {
+	err = s.walkRecords(ctx, func(hash string, rec record) error {
+		k.update(func(st *TaskStatus) { st.Items++ })
+		if rec.loc == locInline || rec.size > limit {
 			return nil
 		}
 		ok, err := s.moveInline(ctx, hash)
@@ -97,9 +130,7 @@ func (s *Store) MoveInline(ctx context.Context, log *slog.Logger) error {
 		if ok {
 			moved++
 			size += rec.stored
-			if moved%10000 == 0 {
-				log.Info("moving small objects inline", "moved", moved, "bytes", size)
-			}
+			k.update(func(st *TaskStatus) { st.Affected++; st.Bytes += rec.stored })
 		}
 		return nil
 	})

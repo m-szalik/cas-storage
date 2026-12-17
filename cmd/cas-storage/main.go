@@ -41,16 +41,24 @@ func main() {
 	// API keys and namespaces; without the file every request is denied.
 	cfgPath := goutils.Env("STORAGE_CONFIG", "/etc/cas-storage/config.yaml")
 
-	auth, err := cas.LoadConfig(cfgPath, root, compress)
+	cfg, err := cas.ReadConfig(cfgPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		log.Warn("config file not found, every request is denied", "config", cfgPath)
-		auth, err = cas.Config{}.Open(root, compress)
-	} else if err == nil && auth.KeyCount() == 0 {
-		log.Warn("no API keys configured, every request is denied", "config", cfgPath)
+		cfg, err = cas.Config{}, nil
 	}
 	if err != nil {
 		log.Error("load config", "err", err)
 		os.Exit(1)
+	}
+	// The databases open here (a later version's is refused); their
+	// migrations and counting run once the server listens (Prepare below).
+	auth, err := cfg.OpenDeferred(root, compress)
+	if err != nil {
+		log.Error("load config", "config", cfgPath, "err", err)
+		os.Exit(1)
+	}
+	if auth.KeyCount() == 0 {
+		log.Warn("no API keys configured, every request is denied", "config", cfgPath)
 	}
 
 	srv := &http.Server{
@@ -62,33 +70,52 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
-	// Objects small enough to be kept inline (stored before inlining existed,
-	// or before inline_max_size grew) move into the catalog database before
-	// the server listens.
-	for name, store := range auth.Namespaces {
-		if err := store.MoveInline(ctx, log.With("namespace", name)); err != nil {
-			log.Error("move small objects inline", "namespace", name, "err", err)
-			_ = auth.Close()
-			os.Exit(1)
-		}
-	}
-
-	// After an unclean shutdown, blobs left without a catalog record are
-	// removed in the background. The mover keeps every object on the backend
-	// its labels and size place it on.
-	for name, store := range auth.Namespaces {
+	// Each namespace gets its background work once it is ready.
+	ready := func(name string, store *cas.Store) {
 		nsLog := log.With("namespace", name)
+		nsLog.Info("namespace ready")
+		// After an unclean shutdown, blobs left without a catalog record are
+		// removed. The mover keeps every object on the backend its labels
+		// and size place it on.
 		go func() {
 			if err := store.CollectOrphans(ctx, nsLog); err != nil && ctx.Err() == nil {
 				nsLog.Error("collect orphan blobs", "err", err)
 			}
 		}()
 		go store.RunMover(ctx, nsLog, auth.MoveScanInterval)
+		// Objects small enough to be kept inline (stored before inlining
+		// existed, or before inline_max_size grew) move into the catalog
+		// database, when inline_max_size changed.
+		go func() {
+			if err := store.MoveInline(ctx, nsLog); err != nil && ctx.Err() == nil {
+				nsLog.Error("move small objects inline", "err", err)
+			}
+		}()
+		if compress {
+			go func() {
+				if err := store.CompressExisting(ctx, nsLog); err != nil && ctx.Err() == nil {
+					nsLog.Error("compress existing objects", "err", err)
+				}
+			}()
+		}
 	}
 
-	// Change-log entries older than the retention go at start and daily;
-	// incremental backups from older tokens are refused then.
+	// The namespaces get ready while the server listens: until then each
+	// answers its status (with the task "migrate") and 503 to the rest. A
+	// namespace that cannot get ready stops the server.
+	prepared := make(chan struct{})
 	go func() {
+		defer close(prepared)
+		if err := auth.Prepare(ctx, log, ready); err != nil {
+			if ctx.Err() != nil {
+				return
+			}
+			log.Error("prepare namespaces", "err", err)
+			_ = auth.Close()
+			os.Exit(1)
+		}
+		// Change-log entries older than the retention go at start and
+		// daily; incremental backups from older tokens are refused then.
 		for {
 			for name, store := range auth.Namespaces {
 				if n, err := store.TrimLog(time.Now().Add(-cas.LogRetention)); err != nil {
@@ -104,17 +131,6 @@ func main() {
 			}
 		}
 	}()
-
-	if compress {
-		for name, store := range auth.Namespaces {
-			nsLog := log.With("namespace", name)
-			go func() {
-				if err := store.CompressExisting(ctx, nsLog); err != nil && ctx.Err() == nil {
-					nsLog.Error("compress existing objects", "err", err)
-				}
-			}()
-		}
-	}
 
 	go func() {
 		log.Info("cas-storage listening", "version", version, "addr", addr, "dir", root, "config", cfgPath,
@@ -146,6 +162,7 @@ func main() {
 	if metricsSrv != nil {
 		_ = metricsSrv.Shutdown(shutdownCtx)
 	}
+	<-prepared // stops at the next migration step
 	if err := auth.Close(); err != nil {
 		log.Error("close stores", "err", err)
 	}

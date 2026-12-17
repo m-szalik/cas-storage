@@ -9,11 +9,13 @@ package cas
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -80,6 +82,9 @@ type Store struct {
 	tasks tasks
 	// restoring: a Restore is running.
 	restoring atomic.Bool
+	// starting: the store is being prepared (migrated, counted) and serves
+	// nothing but its status until then.
+	starting atomic.Bool
 	// dbm counts the commits of db.
 	dbm dbMetrics
 }
@@ -105,10 +110,25 @@ func Open(root string) (*Store, error) {
 }
 
 // New returns a Store keeping its blobs in blobs, and its staged uploads
-// (<root>/tmp), catalog and labels (<root>/store.db) under root. A store
-// without a catalog yet (from an earlier version) gets one first, from the
-// blobs. Close it to release its database.
+// (<root>/tmp), catalog and labels (<root>/store.db) under root, ready to
+// serve: its database migrated, and a store without a catalog yet (from an
+// earlier version) gets one first, from the blobs. Close it to release its
+// database.
 func New(root string, blobs Backend) (*Store, error) {
+	s, err := openStore(root, blobs)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.prepare(context.Background(), slog.Default()); err != nil {
+		_ = s.db.Close()
+		return nil, err
+	}
+	return s, nil
+}
+
+// openStore opens the Store's database (refusing one of a later schema) but
+// does not prepare it: until prepare is done it is not ready to serve.
+func openStore(root string, blobs Backend) (*Store, error) {
 	s := &Store{root: root, tmpDir: filepath.Join(root, "tmp"), defaultLoc: locLocal,
 		moveQ: make(chan string, moveQueueLen),
 		backends: map[uint8]*storeBackend{locLocal: newStoreBackend(
@@ -124,17 +144,6 @@ func New(root string, blobs Backend) (*Store, error) {
 		}
 	}
 	if err := s.openDB(root); err != nil {
-		return nil, err
-	}
-	err := s.buildCatalog()
-	if err == nil {
-		err = s.importLabelFiles(filepath.Join(root, "labels"))
-	}
-	if err == nil {
-		err = s.countObjects()
-	}
-	if err != nil {
-		_ = s.db.Close()
 		return nil, err
 	}
 	return s, nil

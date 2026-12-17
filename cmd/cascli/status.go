@@ -20,6 +20,11 @@ func printStatus(w io.Writer, url string, st cas.Status) error {
 	}
 	line("server", "%s (version %s, up %s)", url, st.Version, (time.Duration(st.UptimeSeconds) * time.Second).String())
 	line("namespace", "%s", ns.Namespace)
+	if ns.State == "starting" {
+		line("state", "starting (migrating and counting its objects; only the status is served)")
+		line("database", "%s", databaseLine(ns))
+		return printTasks(tw, line, st)
+	}
 	line("objects", "%d (%s), stored %s", o.Count, humanBytes(o.Bytes), humanBytes(o.StoredBytes))
 	line("  inline", "%d (%s)", o.Inline.Count, humanBytes(o.Inline.StoredBytes))
 	line("  files", "%d (%s)", o.Files.Count, humanBytes(o.Files.StoredBytes))
@@ -31,7 +36,7 @@ func printStatus(w io.Writer, url string, st cas.Status) error {
 	if o.Fallback > 0 {
 		line("  on fallback", "%d", o.Fallback)
 	}
-	line("database", "%s", humanBytes(ns.DatabaseBytes))
+	line("database", "%s", databaseLine(ns))
 	if ns.ChangeLog.Oldest != nil {
 		line("change log", "%d entries since %s", ns.ChangeLog.Entries, ns.ChangeLog.Oldest.UTC().Format(time.RFC3339))
 	} else {
@@ -75,16 +80,31 @@ func printStatus(w io.Writer, url string, st cas.Status) error {
 	set := ns.Settings
 	line("settings", "compress=%v allow_delete=%v inline_max_size=%s max_upload_size=%s",
 		set.Compress, set.AllowDelete, humanBytes(set.InlineMaxSize), humanBytes(set.MaxUploadSize))
+	return printTasks(tw, line, st)
+}
+
+// printTasks ends the status with its tasks.
+func printTasks(tw *tabwriter.Writer, line func(name, format string, args ...any), st cas.Status) error {
 	serverNow := st.Started.Add(time.Duration(st.UptimeSeconds) * time.Second) // no clock skew
 	name := "tasks"
-	if len(ns.Tasks) == 0 {
+	if len(st.Namespace.Tasks) == 0 {
 		line(name, "none since start")
 	}
-	for _, t := range ns.Tasks {
+	for _, t := range st.Namespace.Tasks {
 		line(name, "%s", taskLine(t, serverNow))
 		name = ""
 	}
 	return tw.Flush()
+}
+
+// databaseLine describes the size of the catalog database and its free
+// pages (reused by later writes; the file never shrinks).
+func databaseLine(ns cas.NamespaceStatus) string {
+	s := humanBytes(ns.DatabaseBytes)
+	if ns.DatabaseBytes > 0 && ns.DatabaseFreeBytes > 0 {
+		s += fmt.Sprintf(", %s free (%d%%)", humanBytes(ns.DatabaseFreeBytes), ns.DatabaseFreeBytes*100/ns.DatabaseBytes)
+	}
+	return s
 }
 
 // taskLine describes a task: name, state, progress and time.
@@ -93,12 +113,22 @@ func taskLine(t cas.TaskStatus, now time.Time) string {
 	if r := t.Replication; r != nil {
 		return s + replicatorLine(r, t.Error)
 	}
-	if t.Total > 0 {
+	switch {
+	case t.Name == "migrate":
+		// Items/Total: migrations; Affected, Bytes: objects done by the step.
+		if t.Total > 0 {
+			s += fmt.Sprintf("%d/%d migrations, ", t.Items, t.Total)
+		}
+		s += fmt.Sprintf("%d objects (%s)", t.Affected, humanBytes(t.Bytes))
+	case t.Total > 0:
 		s += fmt.Sprintf("%d/%d objects (%d%%)", t.Items, t.Total, min(100, t.Items*100/t.Total))
-	} else {
+	default:
 		s += fmt.Sprintf("%d objects", t.Items)
 	}
 	switch t.Name {
+	case "migrate":
+	case "move-inline":
+		s += fmt.Sprintf(", %d moved inline (%s)", t.Affected, humanBytes(t.Bytes))
 	case "compress-existing":
 		s += fmt.Sprintf(", %d compressed, saved %s", t.Affected, humanBytes(t.Bytes))
 	case "collect-orphans":

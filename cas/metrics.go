@@ -185,11 +185,18 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 	m.mu.Unlock()
 
 	var stats []nsStat
+	p.family("cas_namespace_ready", "gauge", "1 once the namespace serves, 0 while it starts (migrations, counting); its other metrics only when ready.")
 	for _, name := range sortedKeys(a.Namespaces) {
 		if namespace != "" && name != namespace {
 			continue
 		}
-		st, err := a.Namespaces[name].metricsStatus()
+		s := a.Namespaces[name]
+		if s.starting.Load() {
+			p.sample("cas_namespace_ready", 0, "namespace", name)
+			continue
+		}
+		p.sample("cas_namespace_ready", 1, "namespace", name)
+		st, err := s.metricsStatus()
 		if err == nil {
 			stats = append(stats, nsStat{name, st})
 		}
@@ -216,6 +223,8 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 	gauge("cas_mirror_stored_bytes", "gauge", "Bytes the mirror copies take as stored.", func(s NamespaceStatus) float64 { return float64(s.Objects.Mirrors.StoredBytes) })
 	gauge("cas_fallback_objects", "gauge", "Objects on a fallback backend, waiting for theirs.", func(s NamespaceStatus) float64 { return float64(s.Objects.Fallback) })
 	gauge("cas_database_bytes", "gauge", "Size of the catalog database.", func(s NamespaceStatus) float64 { return float64(s.DatabaseBytes) })
+	gauge("cas_database_free_bytes", "gauge", "Free pages of the catalog database, reused by later writes (the file never shrinks).",
+		func(s NamespaceStatus) float64 { return float64(s.DatabaseFreeBytes) })
 	gauge("cas_changelog_sequence", "counter", "Changes logged since the database was created.", func(s NamespaceStatus) float64 {
 		_, seq, _ := strings.Cut(s.ChangeLog.Token, "-")
 		n, _ := strconv.ParseFloat(seq, 64)

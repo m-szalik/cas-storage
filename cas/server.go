@@ -19,6 +19,9 @@ import (
 const (
 	maxLabelBody  = 4 << 10
 	maxLabelsBody = 64 << 10
+	// startingRetryAfter is the Retry-After (seconds) of a namespace that
+	// is starting.
+	startingRetryAfter = 10
 )
 
 // PutResult is the JSON returned when an object is stored.
@@ -90,6 +93,13 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 			}
 			if !accessOf(r).perms[perm] {
 				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			// While its store is being prepared (migrated, counted), a
+			// namespace answers only its status and metrics.
+			if st := storeOf(r); st != nil && st.starting.Load() && perm != PermStatus {
+				w.Header().Set("Retry-After", strconv.Itoa(startingRetryAfter))
+				http.Error(w, "namespace starting (see GET /status), try again later", http.StatusServiceUnavailable)
 				return
 			}
 			h(w, r)

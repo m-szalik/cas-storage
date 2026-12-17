@@ -16,6 +16,10 @@ info:
     the one it needs. A missing or unknown key gets `401`, a key without the
     permission `403`.
 
+    While its namespace starts (migrations of its database, counting its
+    objects: `state` `starting` in `GET /status`), every operation but
+    `GET /status` and `GET /metrics` answers `503` with `Retry-After: 10`.
+
     Error responses carry a short `text/plain` message.
   license:
     name: MIT
@@ -807,10 +811,18 @@ components:
           format: int64
         namespace:
           type: object
-          required: [namespace, objects, database_bytes, change_log, orphans, backends, settings, tasks]
+          required: [namespace, state, objects, database_bytes, database_free_bytes, change_log, orphans, backends, settings, tasks]
           properties:
             namespace:
               type: string
+            state:
+              type: string
+              enum: [ready, starting]
+              description: |
+                `starting` while the namespace is migrated and its objects
+                counted: then only `database_bytes`, `database_free_bytes`,
+                `settings` and `tasks` (with `migrate`) are filled in, and
+                every route but `/status` and `/metrics` answers `503`.
             objects:
               type: object
               required: [count, bytes, stored_bytes, inline, files, gzip, labelled]
@@ -847,6 +859,12 @@ components:
               type: integer
               format: int64
               description: Size of the catalog database (`store.db`).
+            database_free_bytes:
+              type: integer
+              format: int64
+              description: |
+                Free pages of `database_bytes`, reused by later writes (the
+                file never shrinks; compact it offline to get them back).
             change_log:
               type: object
               required: [entries, token]
@@ -947,7 +965,7 @@ components:
       properties:
         name:
           type: string
-          description: compress-existing, collect-orphans, move-objects, backup, restore or replicator.
+          description: compress-existing, collect-orphans, move-objects, move-inline, migrate, backup, restore or replicator.
         state:
           type: string
           enum: [running, paused, done, failed, cancelled, in_sync, working, failing]
