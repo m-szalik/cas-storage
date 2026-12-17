@@ -16,6 +16,86 @@ one copy. Objects live in a local directory (e.g. a Kubernetes volume), split
 into namespaces reached with API keys; apart from simple `key=value` labels,
 the metadata about what an object means belongs to the caller.
 
+## Install
+
+Each of these takes the latest release. The server needs a config with at
+least one API key (see [Configuration](#configuration)); the commands make one
+with a random key in `$KEY`.
+
+### Server in Docker
+
+```sh
+mkdir -p cas-storage/data && cd cas-storage
+KEY=$(openssl rand -hex 24)
+cat > config.yaml <<EOF
+namespaces:
+  docs: {}
+keys:
+  - key: "$KEY"
+    namespace: docs
+    permissions: [READ, CREATE, LABEL, STATUS]
+EOF
+docker run -d --name cas-storage -p 8080:8080 --user "$(id -u):$(id -g)" \
+  -v "$PWD/config.yaml:/etc/cas-storage/config.yaml:ro" -v "$PWD/data:/data" \
+  ghcr.io/m-szalik/cas-storage:latest
+```
+
+### Server on Kubernetes (Helm)
+
+```sh
+KEY=$(openssl rand -hex 24)
+cat > my-values.yaml <<EOF
+config:
+  namespaces:
+    docs: {}
+  keys:
+    - key: "$KEY"
+      namespace: docs
+      permissions: [READ, CREATE, LABEL, STATUS]
+EOF
+helm upgrade --install cas-storage oci://ghcr.io/m-szalik/charts/cas-storage \
+  -n storage --create-namespace -f my-values.yaml
+kubectl -n storage port-forward svc/cas-storage 8080:8080 &
+```
+
+See [Helm chart](#helm-chart) for persistence, backends and the other values.
+
+### Server binary (Linux)
+
+```sh
+VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/m-szalik/cas-storage/releases/latest | sed 's|.*/v||')
+ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+curl -fsSL "https://github.com/m-szalik/cas-storage/releases/download/v$VER/cas-storage_${VER}_linux_${ARCH}.tar.gz" \
+  | tar -xzO "cas-storage_${VER}_linux_${ARCH}/cas-storage" > /tmp/cas-storage
+sudo install /tmp/cas-storage /usr/local/bin/
+STORAGE_CONFIG=config.yaml STORAGE_DIR=data cas-storage   # config.yaml as in Docker above
+```
+
+### `cascli` (Linux, macOS)
+
+```sh
+VER=$(curl -fsSLI -o /dev/null -w '%{url_effective}' https://github.com/m-szalik/cas-storage/releases/latest | sed 's|.*/v||')
+OS=$(uname -s | tr '[:upper:]' '[:lower:]'); ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
+mkdir -p ~/.local/bin
+curl -fsSL "https://github.com/m-szalik/cas-storage/releases/download/v$VER/cascli_${VER}_${OS}_${ARCH}.tar.gz" \
+  | tar -xzO "cascli_${VER}_${OS}_${ARCH}/cascli" > ~/.local/bin/cascli && chmod +x ~/.local/bin/cascli
+cascli --version
+```
+
+On Windows, take `cascli_<version>_windows_amd64.zip` from the
+[latest release](https://github.com/m-szalik/cas-storage/releases/latest), or
+`go install github.com/m-szalik/cas-storage/cmd/cascli@latest`. Every archive
+is listed with its SHA-256 in the release's `sha256sums.txt`.
+
+### First steps
+
+```sh
+echo "$KEY" | cascli config set-context local --url http://localhost:8080 --api-key-stdin
+cascli config use-context local
+echo "hello" | cascli put -
+cascli status
+```
+
 ## API
 
 The full description is the OpenAPI 3.1 document
