@@ -1,4 +1,14 @@
+<p align="center"><img src="docs/logo.svg" alt="cas-storage logo" width="128"></p>
+
 # cas-storage
+
+[![publish](https://github.com/m-szalik/cas-storage/actions/workflows/publish.yml/badge.svg?branch=master)](https://github.com/m-szalik/cas-storage/actions/workflows/publish.yml)
+[![Release](https://img.shields.io/github/v/release/m-szalik/cas-storage)](https://github.com/m-szalik/cas-storage/releases/latest)
+[![Go](https://img.shields.io/github/go-mod/go-version/m-szalik/cas-storage)](go.mod)
+[![Go Reference](https://pkg.go.dev/badge/github.com/m-szalik/cas-storage/client.svg)](https://pkg.go.dev/github.com/m-szalik/cas-storage/client)
+[![Image](https://img.shields.io/badge/image-ghcr.io-2496ED?logo=docker&logoColor=white)](https://github.com/m-szalik/cas-storage/pkgs/container/cas-storage)
+[![Helm chart](https://img.shields.io/badge/helm%20chart-ghcr.io-0F1689?logo=helm&logoColor=white)](https://github.com/m-szalik/cas-storage/pkgs/container/charts%2Fcas-storage)
+[![License](https://img.shields.io/github/license/m-szalik/cas-storage)](LICENSE)
 
 A small, immutable, content-addressed file store over HTTP. The id of an
 object is the SHA-256 of its content, so storing the same bytes twice keeps
