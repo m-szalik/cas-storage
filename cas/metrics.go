@@ -252,10 +252,14 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 		}
 	}
 	writeBackendMetrics(p, a, stats)
-	p.family("cas_tasks_running", "gauge", "Background tasks and backups running, by task.")
+	writeReplicatorMetrics(p, stats)
+	p.family("cas_tasks_running", "gauge", "Background tasks and backups running, by task (replicators: cas_replicator_*).")
 	for _, s := range stats {
 		running := map[string]int{}
 		for _, t := range s.st.Tasks {
+			if t.Replication != nil {
+				continue
+			}
 			running[t.Name] += 0 // finished runs show the task at 0
 			if t.State == "running" {
 				running[t.Name]++
@@ -275,6 +279,72 @@ func (a *Auth) WriteMetrics(w io.Writer, namespace string) {
 			}
 		}
 	}
+}
+
+// writeReplicatorMetrics writes the metrics of the namespaces' replicators.
+func writeReplicatorMetrics(p *promWriter, stats []nsStat) {
+	type repl struct {
+		labels []string
+		r      *ReplicationStatus
+		up     float64
+	}
+	var repls []repl
+	for _, s := range stats {
+		for _, t := range s.st.Tasks {
+			if r := t.Replication; r != nil {
+				up := 1.0
+				if r.FailingSince != nil {
+					up = 0
+				}
+				repls = append(repls, repl{[]string{"namespace", s.name, "replicator", r.Replicator, "kind", r.Kind, "target", r.Target}, r, up})
+			}
+		}
+	}
+	family := func(name, typ, help string, value func(r *ReplicationStatus) (float64, bool)) {
+		p.family(name, typ, help)
+		for _, e := range repls {
+			if v, ok := value(e.r); ok {
+				p.sample(name, v, e.labels...)
+			}
+		}
+	}
+	p.family("cas_replicator_up", "gauge", "1 when the replicator's target takes objects, 0 while it is failing.")
+	for _, e := range repls {
+		p.sample("cas_replicator_up", e.up, e.labels...)
+	}
+	family("cas_replicator_copies", "gauge", "Mirror copies on the target of a mirror replicator.", func(r *ReplicationStatus) (float64, bool) {
+		if r.Copies == nil {
+			return 0, false
+		}
+		return float64(r.Copies.Count), true
+	})
+	family("cas_replicator_pending_objects", "gauge", "Objects waiting for the replicator.", func(r *ReplicationStatus) (float64, bool) {
+		return float64(r.Pending.Count), true
+	})
+	family("cas_replicator_pending_bytes", "gauge", "Stored bytes of the objects waiting for the replicator.", func(r *ReplicationStatus) (float64, bool) {
+		return float64(r.Pending.StoredBytes), true
+	})
+	family("cas_replicator_lag_seconds", "gauge", "How long the oldest object waiting for the replicator waits.", func(r *ReplicationStatus) (float64, bool) {
+		return r.LagSeconds, true
+	})
+	family("cas_replicator_copied_total", "counter", "Copies made (fallback: objects moved) since start.", func(r *ReplicationStatus) (float64, bool) {
+		return float64(r.Copied.Count), true
+	})
+	family("cas_replicator_copied_bytes_total", "counter", "Bytes copied (fallback: moved) since start.", func(r *ReplicationStatus) (float64, bool) {
+		return float64(r.Copied.StoredBytes), true
+	})
+	family("cas_replicator_removed_total", "counter", "Copies no longer wanted removed since start.", func(r *ReplicationStatus) (float64, bool) {
+		return float64(r.Removed), true
+	})
+	family("cas_replicator_failures_total", "counter", "Objects skipped after an error since start.", func(r *ReplicationStatus) (float64, bool) {
+		return float64(r.Failed), true
+	})
+	family("cas_replicator_last_success_timestamp_seconds", "gauge", "When the replicator last did an object's work (Unix time).", func(r *ReplicationStatus) (float64, bool) {
+		if r.LastSuccess == nil {
+			return 0, false
+		}
+		return float64(r.LastSuccess.UnixNano()) / 1e9, true
+	})
 }
 
 // nsStat is a namespace's status, for the metrics.

@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"os/signal"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -82,35 +83,37 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 
 	var putLabels []string
 	put := &cobra.Command{
-		Use:   "put <file|->",
-		Short: "Store a file (- for stdin) and print its hash",
-		Args:  cobra.ExactArgs(1),
+		Use:   "put <file|->...",
+		Short: "Store files (- for stdin) and print their hashes",
+		Long: "Store files (- for stdin) and print their hashes: the hash alone for one file, " +
+			"\"<hash>  <file>\" lines for several. Several files share one connection to the server.",
+		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			sel, err := parseLabels(putLabels, false)
 			if err != nil {
 				return err
 			}
-			r := cmd.InOrStdin()
-			if args[0] != "-" {
-				f, err := os.Open(args[0])
-				if err != nil {
-					return err
-				}
-				defer goutils.CloseQuietly(f)
-				r = f
+			if n := len(slices.DeleteFunc(slices.Clone(args), func(a string) bool { return a != "-" })); n > 1 {
+				return errors.New("stdin (-) given more than once")
 			}
 			c := cl()
-			hash, err := c.PutStream(cmd.Context(), r)
-			if err != nil {
-				return err
-			}
-			for _, k := range sortedKeys(sel) {
-				if err := c.SetLabel(cmd.Context(), hash, k, sel[k]); err != nil {
-					return fmt.Errorf("label %s: %w", k, err)
+			for _, name := range args {
+				hash, err := putFile(cmd, c, name, sel)
+				if err != nil {
+					if len(args) > 1 {
+						err = fmt.Errorf("%s: %w", name, err)
+					}
+					return err
+				}
+				line := hash
+				if len(args) > 1 {
+					line += "  " + name
+				}
+				if _, err := fmt.Fprintln(cmd.OutOrStdout(), line); err != nil {
+					return err
 				}
 			}
-			_, err = fmt.Fprintln(cmd.OutOrStdout(), hash)
-			return err
+			return nil
 		},
 	}
 	put.Flags().StringArrayVarP(&putLabels, "label", "l", nil, "set a label key=value on the object (repeatable)")
@@ -485,6 +488,30 @@ func parseTime(s string, now time.Time) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("invalid time %q, want RFC 3339 or a duration such as 24h", s)
 	}
 	return now.Add(-d), nil
+}
+
+// putFile stores the file name (- for stdin) with the labels sel and
+// answers its hash.
+func putFile(cmd *cobra.Command, c *client.Client, name string, sel map[string]string) (string, error) {
+	r := cmd.InOrStdin()
+	if name != "-" {
+		f, err := os.Open(name)
+		if err != nil {
+			return "", err
+		}
+		defer goutils.CloseQuietly(f)
+		r = f
+	}
+	hash, err := c.PutStream(cmd.Context(), r)
+	if err != nil {
+		return "", err
+	}
+	for _, k := range sortedKeys(sel) {
+		if err := c.SetLabel(cmd.Context(), hash, k, sel[k]); err != nil {
+			return "", fmt.Errorf("label %s: %w", k, err)
+		}
+	}
+	return hash, nil
 }
 
 func sortedKeys(m map[string]string) []string {

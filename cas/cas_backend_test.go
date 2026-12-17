@@ -99,8 +99,8 @@ func TestStoreMovesToRemoteCAS(t *testing.T) {
 	}
 	defer func() { _ = s.Close() }()
 	s.Compress = true
-	if err := s.SetBackends([]BackendSpec{{Name: "remote", Type: "cas", Backend: b}}, "", nil,
-		[]Rule{{Labels: map[string]string{"tier": "remote"}, Backend: "remote"}}); err != nil {
+	if err := s.SetBackends([]BackendSpec{{Name: "remote", Type: "cas", Backend: b}}, "",
+		[]Rule{{Labels: map[string]string{"tier": "remote"}, Backend: "remote"}}, nil); err != nil {
 		t.Fatal(err)
 	}
 	h, _, _, _ := s.Put(bytes.NewReader(xmlDoc)) // gzipped here

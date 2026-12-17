@@ -61,17 +61,20 @@ type record struct {
 	loc  uint8
 	gzip bool // stored gzipped
 	// fallback: written to the fallback of the backend it belongs on, which
-	// was unavailable; the mover moves it there.
+	// was unavailable; its fallback replicator moves it there.
 	fallback bool
-	size     int64 // uncompressed length, what clients see
-	stored   int64 // stored length
+	copies   []blobCopy // mirror copies on other backends (see copies.go)
+	size     int64      // uncompressed length, what clients see
+	stored   int64      // stored length
 	mtime    time.Time
 }
 
 // encode lays r out as: version, loc, flags (bit 0 gzip, bit 1 fallback), size, stored,
-// mtime (Unix nanoseconds); integers big endian.
+// mtime (Unix nanoseconds), then per mirror copy: loc, flags (bit 0 gzip),
+// stored; integers big endian. A record without copies is recordLen bytes,
+// as before copies existed (an older version refuses a longer one).
 func (r record) encode() []byte {
-	b := make([]byte, recordLen)
+	b := make([]byte, recordLen, recordLen+len(r.copies)*copyLen)
 	b[0] = catalogVersion
 	b[1] = r.loc
 	if r.gzip {
@@ -83,21 +86,33 @@ func (r record) encode() []byte {
 	binary.BigEndian.PutUint64(b[3:], uint64(r.size))
 	binary.BigEndian.PutUint64(b[11:], uint64(r.stored))
 	binary.BigEndian.PutUint64(b[19:], uint64(r.mtime.UnixNano()))
+	for _, c := range r.copies {
+		flags := byte(0)
+		if c.gzip {
+			flags = 1
+		}
+		b = append(b, c.loc, flags)
+		b = binary.BigEndian.AppendUint64(b, uint64(c.stored))
+	}
 	return b
 }
 
 func decodeRecord(b []byte) (record, error) {
-	if len(b) != recordLen || b[0] != catalogVersion {
+	if len(b) < recordLen || (len(b)-recordLen)%copyLen != 0 || b[0] != catalogVersion {
 		return record{}, fmt.Errorf("cas: bad catalog record (%d bytes)", len(b))
 	}
-	return record{
+	r := record{
 		loc:      b[1],
 		gzip:     b[2]&1 != 0,
 		fallback: b[2]&2 != 0,
 		size:     int64(binary.BigEndian.Uint64(b[3:])),
 		stored:   int64(binary.BigEndian.Uint64(b[11:])),
 		mtime:    time.Unix(0, int64(binary.BigEndian.Uint64(b[19:]))),
-	}, nil
+	}
+	for p := b[recordLen:]; len(p) > 0; p = p[copyLen:] {
+		r.copies = append(r.copies, blobCopy{loc: p[0], gzip: p[1]&1 != 0, stored: int64(binary.BigEndian.Uint64(p[2:]))})
+	}
+	return r, nil
 }
 
 // hashKey is the catalog key of a valid hash: its 32 raw bytes.
@@ -159,7 +174,7 @@ func (s *Store) openDB(root string) error {
 		return fmt.Errorf("cas: open %s: %w", path, err)
 	}
 	err = db.Update(func(tx *bolt.Tx) error {
-		for _, b := range [][]byte{labelsBucket, indexBucket, objectsBucket, blobsBucket, metaBucket, copiesBucket} {
+		for _, b := range [][]byte{labelsBucket, indexBucket, objectsBucket, blobsBucket, metaBucket} {
 			if _, err := tx.CreateBucketIfNotExists(b); err != nil {
 				return err
 			}
@@ -396,11 +411,7 @@ func (s *Store) removeOrphan(back *storeBackend, b Blob) (bool, error) {
 	if found && rec.loc == back.loc && rec.gzip == b.Gzip {
 		return false, nil
 	}
-	cs, err := s.copies(b.Hash)
-	if err != nil {
-		return false, err
-	}
-	if c, ok := copyAt(cs, back.loc); ok && c.gzip == b.Gzip {
+	if c, ok := copyAt(rec.copies, back.loc); found && ok && c.gzip == b.Gzip {
 		return false, nil
 	}
 	if err := back.Remove(b); err != nil && !errors.Is(err, ErrNotFound) {

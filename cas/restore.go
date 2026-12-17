@@ -390,6 +390,7 @@ func (rs *restorer) commitBatch(batch []*restoreEntry) error {
 	var addedRecs []record
 	var relabelled []string
 	labelled := 0
+	pd := pendingDelta{}
 	err := s.update(func(tx *bolt.Tx) error {
 		for _, e := range batch {
 			cur, found, err := getRecord(tx, e.hash)
@@ -415,6 +416,9 @@ func (rs *restorer) commitBatch(batch []*restoreEntry) error {
 					return err
 				}
 				added, addedRecs = append(added, e), append(addedRecs, rec)
+				if err := s.enqueueNew(tx, pd, e.hash, rec, e.labels); err != nil {
+					return err
+				}
 			default:
 				rec := e.rec
 				rec.mtime = now
@@ -425,6 +429,9 @@ func (rs *restorer) commitBatch(batch []*restoreEntry) error {
 					return err
 				}
 				added, addedRecs = append(added, e), append(addedRecs, rec)
+				if err := s.enqueueNew(tx, pd, e.hash, rec, e.labels); err != nil {
+					return err
+				}
 			}
 			if e.labels == nil {
 				continue
@@ -457,13 +464,9 @@ func (rs *restorer) commitBatch(batch []*restoreEntry) error {
 	rs.res.New += len(added)
 	rs.res.Labels += labelled
 	rs.k.update(func(st *TaskStatus) { st.Affected += int64(len(added)) })
+	pd.apply()
 	for _, h := range relabelled {
 		s.notifyLabels(h) // its place may change
-	}
-	for i, e := range added {
-		if addedRecs[i].fallback || s.anyMirror {
-			s.notifyMove(e.hash) // to its backend, its mirror copies
-		}
 	}
 	return nil
 }

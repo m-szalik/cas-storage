@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 	"time"
 
@@ -89,6 +90,9 @@ func printStatus(w io.Writer, url string, st cas.Status) error {
 // taskLine describes a task: name, state, progress and time.
 func taskLine(t cas.TaskStatus, now time.Time) string {
 	s := fmt.Sprintf("%-17s  %-9s  ", t.Name, t.State)
+	if r := t.Replication; r != nil {
+		return s + replicatorLine(r, t.Error)
+	}
 	if t.Total > 0 {
 		s += fmt.Sprintf("%d/%d objects (%d%%)", t.Items, t.Total, min(100, t.Items*100/t.Total))
 	} else {
@@ -119,6 +123,51 @@ func taskLine(t cas.TaskStatus, now time.Time) string {
 	}
 	if t.Error != "" {
 		s += ": " + t.Error
+	}
+	return s
+}
+
+// replicatorLine describes a replicator's state, with err, why it fails.
+func replicatorLine(r *cas.ReplicationStatus, err string) string {
+	s := r.Replicator + ": "
+	if r.Kind == "fallback" {
+		s += r.Source + " -> " + r.Target
+	} else {
+		s += "-> " + r.Target
+		if len(r.Labels) > 0 {
+			labels := make([]string, 0, len(r.Labels))
+			for _, k := range sortedKeys(r.Labels) {
+				labels = append(labels, k+"="+r.Labels[k])
+			}
+			s += " (" + strings.Join(labels, ",") + ")"
+		}
+	}
+	s += fmt.Sprintf(", %d pending (%s)", r.Pending.Count, humanBytes(r.Pending.StoredBytes))
+	if r.Pending.Count > 0 {
+		s += fmt.Sprintf(", lag %s", (time.Duration(r.LagSeconds) * time.Second).String())
+	}
+	verb := "copied"
+	if r.Kind == "fallback" {
+		verb = "moved"
+	}
+	s += fmt.Sprintf(", %d %s (%s)", r.Copied.Count, verb, humanBytes(r.Copied.StoredBytes))
+	if r.Removed > 0 {
+		s += fmt.Sprintf(", %d removed", r.Removed)
+	}
+	if r.Copies != nil {
+		s += fmt.Sprintf(", %d copies (%s)", r.Copies.Count, humanBytes(r.Copies.StoredBytes))
+	}
+	if r.Failed > 0 {
+		s += fmt.Sprintf(", %d failed", r.Failed)
+	}
+	if r.FailingSince != nil {
+		s += ", failing since " + r.FailingSince.UTC().Format(time.RFC3339)
+		if r.RetryAt != nil {
+			s += " (retry at " + r.RetryAt.UTC().Format(time.RFC3339) + ")"
+		}
+		if err != "" {
+			s += ": " + err
+		}
 	}
 	return s
 }

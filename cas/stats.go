@@ -25,6 +25,7 @@ type counts struct {
 	gzip                         int64
 	byLoc                        map[uint8]Usage // files by backend, copies included
 	copies, copiesStored         int64           // mirror copies
+	copiesAt                     map[uint8]Usage // mirror copies by backend
 	fallback                     int64           // objects waiting on a fallback backend
 	orphanRun                    time.Time
 	orphansRemoved, orphansFreed int64
@@ -65,6 +66,9 @@ func (c *counts) add(r *record, sign int64) {
 	if r.fallback {
 		c.fallback += sign
 	}
+	for _, cp := range r.copies {
+		c.addCopy(cp, sign)
+	}
 }
 
 // addCopy counts a mirror copy (sign 1) or its removal (-1).
@@ -78,30 +82,21 @@ func (c *counts) addCopy(cp blobCopy, sign int64) {
 	u.Count += sign
 	u.StoredBytes += sign * cp.stored
 	c.byLoc[cp.loc] = u
-}
-
-// applyCopies moves the counts from the copies old to new.
-func (c *counts) applyCopies(old, new []blobCopy) {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for _, cp := range old {
-		c.addCopy(cp, -1)
+	if c.copiesAt == nil {
+		c.copiesAt = map[uint8]Usage{}
 	}
-	for _, cp := range new {
-		c.addCopy(cp, 1)
-	}
+	u = c.copiesAt[cp.loc]
+	u.Count += sign
+	u.StoredBytes += sign * cp.stored
+	c.copiesAt[cp.loc] = u
 }
 
 // countObjects builds the counts from the catalog.
 func (s *Store) countObjects() error {
-	err := s.walkRecords(context.Background(), func(_ string, r record) error {
+	return s.walkRecords(context.Background(), func(_ string, r record) error {
 		s.counts.add(&r, 1)
 		return nil
 	})
-	if err != nil {
-		return err
-	}
-	return s.countCopies()
 }
 
 // NamespaceStatus is what /status tells about the key's namespace.
@@ -236,6 +231,6 @@ func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatu
 	}
 	st.Settings = Settings{Compress: s.Compress, AllowDelete: allowDelete,
 		InlineMaxSize: s.InlineMaxSize, MaxUploadSize: s.MaxUploadSize}
-	st.Tasks = s.tasks.snapshot()
+	st.Tasks = append(s.tasks.snapshot(), s.replicatorTasks()...)
 	return st, err
 }

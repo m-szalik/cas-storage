@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 
@@ -19,12 +20,22 @@ import (
 
 func TestRecordRoundTrip(t *testing.T) {
 	want := record{loc: locLocal, gzip: true, size: 1 << 40, stored: 12345, mtime: time.Unix(1700000000, 123456789)}
-	got, err := decodeRecord(want.encode())
-	if err != nil || got != want {
-		t.Fatalf("decode = %+v, %v; want %+v", got, err, want)
+	b := want.encode()
+	got, err := decodeRecord(b)
+	if err != nil || !reflect.DeepEqual(got, want) || len(b) != recordLen {
+		t.Fatalf("decode = %+v, %v (%d bytes); want %+v", got, err, len(b), want)
 	}
-	if _, err := decodeRecord([]byte{2}); err == nil {
-		t.Fatal("bad record decoded")
+	want.fallback = true
+	want.copies = []blobCopy{{loc: 3, gzip: true, stored: 99}, {loc: 4, stored: 1 << 33}}
+	b = want.encode()
+	got, err = decodeRecord(b)
+	if err != nil || !reflect.DeepEqual(got, want) || len(b) != recordLen+2*copyLen {
+		t.Fatalf("decode with copies = %+v, %v (%d bytes); want %+v", got, err, len(b), want)
+	}
+	for _, bad := range [][]byte{{2}, append(b, 1), append([]byte{2}, b[1:]...)} {
+		if _, err := decodeRecord(bad); err == nil {
+			t.Fatalf("bad record %x decoded", bad)
+		}
 	}
 }
 

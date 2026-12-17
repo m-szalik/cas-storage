@@ -94,7 +94,7 @@ func (lr limitedReader) Read(p []byte) (int, error) {
 
 // notifyLabels tells the mover that hash's labels changed.
 func (s *Store) notifyLabels(hash string) {
-	if len(s.rules) > 0 {
+	if len(s.rules) > 0 || s.anyMirror {
 		s.notifyMove(hash)
 	}
 }
@@ -110,8 +110,10 @@ func (s *Store) notifyMove(hash string) {
 
 // RunMover keeps the objects on the backends placement says, until ctx is
 // done: a full scan now and every interval (0: only now), and the objects
-// whose labels change meanwhile.
+// whose labels change meanwhile; and runs the replicators, giving them the
+// objects that lack a copy.
 func (s *Store) RunMover(ctx context.Context, log *slog.Logger, interval time.Duration) {
+	s.runReplicators(ctx, log)
 	var tick <-chan time.Time
 	if interval > 0 {
 		t := time.NewTicker(interval)
@@ -155,23 +157,77 @@ func (s *Store) moveAll(ctx context.Context, log *slog.Logger) (err error) {
 	s.counts.mu.Unlock()
 	k := s.tasks.start("move-objects", "full scan", total)
 	defer func() { k.end(err) }()
-	return s.walkRecords(ctx, func(hash string, rec record) error {
+	q := &enqueuer{s: s}
+	err = s.walkRecords(ctx, func(hash string, rec record) error {
 		k.update(func(st *TaskStatus) { st.Items++ })
-		return s.moveIfMisplaced(ctx, log, k, hash)
+		return s.moveIfMisplaced(ctx, log, k, q, hash)
 	})
+	if ferr := q.flush(); err == nil {
+		err = ferr
+	}
+	return err
 }
 
-// moveChanged moves the objects of batch (new, relabelled) that are not
-// where they belong.
+// enqueuer gathers the objects the mover finds for the replicators, to queue
+// them in few commits.
+type enqueuer struct {
+	s    *Store
+	reqs []enqueueReq
+}
+
+type enqueueReq struct {
+	r      *replicator
+	hash   string
+	stored int64
+}
+
+// add queues hash for r, committed by the next flush (soon).
+func (q *enqueuer) add(r *replicator, hash string, stored int64) error {
+	q.reqs = append(q.reqs, enqueueReq{r, hash, stored})
+	if len(q.reqs) >= catalogBatch {
+		return q.flush()
+	}
+	return nil
+}
+
+func (q *enqueuer) flush() error {
+	if len(q.reqs) == 0 {
+		return nil
+	}
+	d := pendingDelta{}
+	err := q.s.update(func(tx *bolt.Tx) error {
+		for _, e := range q.reqs {
+			if err := enqueue(tx, d, e.r, e.hash, e.stored); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	q.reqs = q.reqs[:0]
+	d.apply()
+	return nil
+}
+
+// moveChanged moves the objects of batch (relabelled) that are not where
+// they belong.
 func (s *Store) moveChanged(ctx context.Context, log *slog.Logger, batch map[string]bool) (err error) {
-	k := s.tasks.start("move-objects", "new and relabelled objects", int64(len(batch)))
+	k := s.tasks.start("move-objects", "label changes", int64(len(batch)))
 	defer func() { k.end(err) }()
+	q := &enqueuer{s: s}
+	defer func() {
+		if ferr := q.flush(); err == nil {
+			err = ferr
+		}
+	}()
 	for _, hash := range sortedKeys(batch) {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		k.update(func(st *TaskStatus) { st.Items++ })
-		if err := s.moveIfMisplaced(ctx, log, k, hash); err != nil {
+		if err := s.moveIfMisplaced(ctx, log, k, q, hash); err != nil {
 			return err
 		}
 	}
@@ -182,9 +238,9 @@ func (s *Store) moveChanged(ctx context.Context, log *slog.Logger, batch map[str
 // reconcile). A backend that cannot take it pauses the task until it can (or
 // ctx is done); an object that cannot be moved for good is skipped, counted
 // as failed.
-func (s *Store) moveIfMisplaced(ctx context.Context, log *slog.Logger, k *task, hash string) error {
+func (s *Store) moveIfMisplaced(ctx context.Context, log *slog.Logger, k *task, q *enqueuer, hash string) error {
 	for steps := 0; ; {
-		changed, bytes, to, from, err := s.reconcile(ctx, hash)
+		changed, bytes, to, from, err := s.reconcile(ctx, q, hash)
 		switch {
 		case err == nil && !changed, steps >= maxMoveSteps:
 			return nil // where it belongs; or changing meanwhile, for the next scan
@@ -224,6 +280,7 @@ type place struct {
 	rec     record
 	found   bool
 	copies  []blobCopy
+	labels  map[string]string
 	to      uint8   // where its primary copy belongs
 	mirrors []uint8 // the backends its mirror copies belong on
 }
@@ -234,14 +291,11 @@ func (s *Store) misplaced(hash string) (p place, err error) {
 		if p.rec, p.found, err = getRecord(tx, hash); err != nil || !p.found {
 			return err
 		}
-		if p.copies, err = getCopies(tx, hash); err != nil {
+		p.copies = p.rec.copies
+		if p.labels, err = getLabels(tx, hash); err != nil {
 			return err
 		}
-		labels, err := getLabels(tx, hash)
-		if err != nil {
-			return err
-		}
-		p.to, p.mirrors = s.placement(p.rec.size, labels)
+		p.to, p.mirrors = s.placement(p.rec.size, p.labels)
 		return nil
 	})
 	return p, err
@@ -252,14 +306,20 @@ func (s *Store) misplaced(hash string) (p place, err error) {
 // bytes it copied, and the locations of the step (for errors). In order:
 // the primary copy goes where it belongs (an existing mirror copy there is
 // promoted; the old primary stays as a mirror copy when one belongs there),
-// the fallback mark goes, a missing mirror copy is added, an unwanted one is
-// removed.
-func (s *Store) reconcile(ctx context.Context, hash string) (changed bool, bytes int64, to, from uint8, err error) {
+// the fallback mark goes, an unwanted mirror copy is removed. What is left to
+// replicators goes to q: an object on a fallback with a fallback replicator,
+// a missing mirror copy.
+func (s *Store) reconcile(ctx context.Context, q *enqueuer, hash string) (changed bool, bytes int64, to, from uint8, err error) {
 	p, err := s.misplaced(hash)
 	if err != nil || !p.found {
 		return false, 0, 0, 0, err
 	}
 	rec := p.rec
+	if rec.fallback && rec.loc != p.to {
+		if r := s.fallbackReplicator(rec.loc, p.to); r != nil {
+			return false, 0, 0, 0, q.add(r, hash, rec.stored)
+		}
+	}
 	keepOld := rec.loc != locInline && slices.Contains(p.mirrors, rec.loc)
 	if rec.loc != p.to {
 		if c, ok := copyAt(p.copies, p.to); ok {
@@ -270,14 +330,21 @@ func (s *Store) reconcile(ctx context.Context, hash string) (changed bool, bytes
 	if rec.fallback {
 		return true, 0, rec.loc, rec.loc, s.clearFallback(hash, rec)
 	}
-	for _, m := range p.mirrors {
-		if _, ok := copyAt(p.copies, m); !ok {
-			return true, rec.stored, m, rec.loc, s.addCopy(ctx, hash, rec, m)
-		}
-	}
 	for _, c := range p.copies {
 		if c.loc == rec.loc || !slices.Contains(p.mirrors, c.loc) {
 			return true, 0, c.loc, c.loc, s.removeCopy(hash, c)
+		}
+	}
+	for _, m := range p.mirrors {
+		if _, ok := copyAt(p.copies, m); ok {
+			continue
+		}
+		for _, r := range s.replicators {
+			if r.target == m && r.wants(p.labels) {
+				if err := q.add(r, hash, rec.stored); err != nil {
+					return false, 0, 0, 0, err
+				}
+			}
 		}
 	}
 	return false, 0, 0, 0, nil
@@ -306,11 +373,7 @@ func (s *Store) stage(ctx context.Context, hash string, rec record, to uint8) (s
 	src, err := s.openStored(hash, rec)
 	st := staged{gz: rec.gzip}
 	if err != nil {
-		cs, cerr := s.copies(hash)
-		if cerr != nil {
-			return staged{}, cerr
-		}
-		for _, c := range cs {
+		for _, c := range rec.copies {
 			if c.loc == to {
 				continue
 			}
@@ -426,22 +489,14 @@ func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint
 	if err == nil && (!found || cur.loc != rec.loc || cur.gzip != rec.gzip) {
 		err = errMoveRaced
 	}
-	var oldCopies, newCopies []blobCopy
 	if err == nil {
 		next := cur
 		next.loc, next.gzip, next.stored, next.fallback = to, gz, stored, false
+		next.copies = withoutCopy(cur.copies, to)
+		if keepOld {
+			next.copies = append(next.copies, blobCopy{loc: cur.loc, gzip: cur.gzip, stored: cur.stored})
+		}
 		err = s.batch(func(tx *bolt.Tx) error {
-			cs, err := getCopies(tx, hash)
-			if err != nil {
-				return err
-			}
-			oldCopies, newCopies = cs, withoutCopy(cs, to)
-			if keepOld {
-				newCopies = append(newCopies, blobCopy{loc: cur.loc, gzip: cur.gzip, stored: cur.stored})
-			}
-			if err := putCopies(tx, hash, newCopies); err != nil {
-				return err
-			}
 			if rec.loc == locInline {
 				if err := tx.Bucket(blobsBucket).Delete(hashKey(hash)); err != nil {
 					return err
@@ -454,7 +509,6 @@ func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint
 		})
 		if err == nil {
 			s.counts.apply(&cur, &next)
-			s.counts.applyCopies(oldCopies, newCopies)
 		}
 	}
 	unlock()
@@ -472,7 +526,7 @@ func (s *Store) moveObject(ctx context.Context, hash string, rec record, to uint
 	}
 	// A mirror copy on to (replaced by the new primary) is gone too, unless
 	// it is the very blob.
-	if c, ok := copyAt(oldCopies, to); ok && c.gzip != gz {
+	if c, ok := copyAt(cur.copies, to); ok && c.gzip != gz {
 		s.dropBlob(to, c.blob(hash))
 	}
 	return nil
@@ -486,25 +540,17 @@ func (s *Store) promote(hash string, rec record, c blobCopy, keepOld bool) error
 	if err == nil && (!found || cur.loc != rec.loc || cur.gzip != rec.gzip) {
 		err = errMoveRaced
 	}
-	var oldCopies, newCopies []blobCopy
+	if have, ok := copyAt(cur.copies, c.loc); err == nil && (!ok || have != c) {
+		err = errMoveRaced
+	}
 	next := cur
 	if err == nil {
 		next.loc, next.gzip, next.stored, next.fallback = c.loc, c.gzip, c.stored, false
+		next.copies = withoutCopy(cur.copies, c.loc)
+		if keepOld {
+			next.copies = append(next.copies, blobCopy{loc: cur.loc, gzip: cur.gzip, stored: cur.stored})
+		}
 		err = s.batch(func(tx *bolt.Tx) error {
-			cs, err := getCopies(tx, hash)
-			if err != nil {
-				return err
-			}
-			if _, ok := copyAt(cs, c.loc); !ok {
-				return errMoveRaced
-			}
-			oldCopies, newCopies = cs, withoutCopy(cs, c.loc)
-			if keepOld {
-				newCopies = append(newCopies, blobCopy{loc: cur.loc, gzip: cur.gzip, stored: cur.stored})
-			}
-			if err := putCopies(tx, hash, newCopies); err != nil {
-				return err
-			}
 			if cur.loc == locInline {
 				if err := tx.Bucket(blobsBucket).Delete(hashKey(hash)); err != nil {
 					return err
@@ -515,7 +561,6 @@ func (s *Store) promote(hash string, rec record, c blobCopy, keepOld bool) error
 	}
 	if err == nil {
 		s.counts.apply(&cur, &next)
-		s.counts.applyCopies(oldCopies, newCopies)
 	}
 	unlock()
 	if errors.Is(err, errMoveRaced) {
@@ -564,29 +609,29 @@ func (s *Store) addCopy(ctx context.Context, hash string, rec record, to uint8) 
 	c := blobCopy{loc: to, gzip: st.gz, stored: st.stored}
 	unlock := s.lock(hash)
 	added, ours := false, false // ours: the blob is the object's anyway
+	var cur, next record
 	err = s.batch(func(tx *bolt.Tx) error {
 		added, ours = false, false
-		cur, found, err := getRecord(tx, hash)
-		if err != nil || !found {
+		var found bool
+		var err error
+		if cur, found, err = getRecord(tx, hash); err != nil || !found {
 			return err // gone meanwhile
 		}
 		if cur.loc == to {
 			ours = cur.gzip == c.gzip // moved there meanwhile
 			return nil
 		}
-		cs, err := getCopies(tx, hash)
-		if err != nil {
-			return err
-		}
-		if have, ok := copyAt(cs, to); ok {
+		if have, ok := copyAt(cur.copies, to); ok {
 			ours = have.gzip == c.gzip
 			return nil
 		}
+		next = cur
+		next.copies = append(slices.Clone(cur.copies), c)
 		added = true
-		return putCopies(tx, hash, append(cs, c))
+		return putRecord(tx, hash, next)
 	})
 	if err == nil && added {
-		s.counts.applyCopies(nil, []blobCopy{c})
+		s.counts.apply(&cur, &next)
 	}
 	unlock()
 	if !added && !ours {
@@ -598,26 +643,25 @@ func (s *Store) addCopy(ctx context.Context, hash string, rec record, to uint8) 
 // removeCopy removes the mirror copy c of hash.
 func (s *Store) removeCopy(hash string, c blobCopy) error {
 	unlock := s.lock(hash)
-	var cur record
+	var cur, next record
 	removed := false
 	err := s.batch(func(tx *bolt.Tx) error {
 		removed = false
+		var found bool
 		var err error
-		if cur, _, err = getRecord(tx, hash); err != nil {
+		if cur, found, err = getRecord(tx, hash); err != nil || !found {
 			return err
 		}
-		cs, err := getCopies(tx, hash)
-		if err != nil {
-			return err
-		}
-		if _, ok := copyAt(cs, c.loc); !ok {
+		if _, ok := copyAt(cur.copies, c.loc); !ok {
 			return nil
 		}
+		next = cur
+		next.copies = withoutCopy(cur.copies, c.loc)
 		removed = true
-		return putCopies(tx, hash, withoutCopy(cs, c.loc))
+		return putRecord(tx, hash, next)
 	})
 	if err == nil && removed {
-		s.counts.applyCopies([]blobCopy{c}, nil)
+		s.counts.apply(&cur, &next)
 	}
 	unlock()
 	if err == nil && removed && (cur.loc != c.loc || cur.gzip != c.gzip) {

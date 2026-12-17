@@ -21,13 +21,20 @@ Helm chart are documented here. The format follows
   `cas_backend_network_received_bytes_total`). Commits of the catalog
   database: `cas_db_commits_total`, `cas_db_commit_duration_seconds`.
 - `cascli metrics` shows a table of the backends and one of the database.
-- Mirror: `mirror` of a namespace or a rule names backends keeping extra
-  copies of objects (inline ones included, as files); the mover adds and
-  removes them, and reads use a mirror copy when the object's own copy
-  fails. Stored in the new `copies` bucket of `store.db`.
+- `cascli put` takes several files (`cascli put *.pdf`); they go over one
+  connection, and it prints a `<hash>  <file>` line each.
+- Replicators: `replicators` of a namespace (`name`, optional `labels`,
+  `target`) keep a copy of the objects they match on their target backend
+  (inline ones included, as files); reads use a copy when the object's own
+  copy fails. An object's copies are listed in its catalog record.
 - Fallback: `fallback` of a backend names where new objects go while it
-  cannot take them (errors, `min_free`; 30 s circuit breaker); the mover
-  moves them to their backend when it is back.
+  cannot take them (errors, `min_free`; 30 s circuit breaker); its replicator
+  `fallback:<backend>` moves them to the backend when it is back.
+- Each replicator has a persistent queue (bucket `pending`) and its own
+  worker; `/status` and `cascli status` always list it as a task
+  `replicator` with its state (`in_sync`, `working`, `failing` with since
+  when, why and next retry), pending objects, lag and work done. Metrics
+  `cas_replicator_*` per replicator, a REPLICATOR table in `cascli metrics`.
 - `/status` and `cascli status`: mirror copies, objects on a fallback, a
   backend's fallback and whether it is unavailable; list entries carry
   `mirrors` and `fallback`. Metrics `cas_mirror_copies`,
@@ -35,15 +42,20 @@ Helm chart are documented here. The format follows
 
 ### Changed
 
-- The `move-objects` task also runs for new objects when mirrors or a
-  fallback need it; its detail reads `new and relabelled objects` instead of
-  `label changes`. `cas_backend_objects` counts mirror copies too.
-- A database written with mirror copies or fallback objects should not be
-  opened by an older version: it ignores the copies (they become orphans it
-  removes) and the fallback mark.
+- `cas_backend_objects` counts mirror copies too.
+- Downgrade: a record without mirror copies keeps the 0.5.0 format, so an
+  older version opens a database without copies (it ignores the fallback
+  mark; its mover still moves those objects to the default backend). Once an
+  object has copies, an older version refuses to start (`bad catalog
+  record`) instead of losing them. The queues of the replicators (bucket
+  `pending` of `store.db`) are ignored by it.
 
 ### Fixed
 
+- Remote backends (`s3`, `cas`) keep up to 64 idle connections instead of
+  Go's default 2: concurrent requests (uploads, the mover, replicators)
+  opened a new connection, with its TLS handshake, for about every third
+  request.
 - Container image build: the Dockerfile uses buildkit's built-in frontend
   instead of pulling `docker/dockerfile` (a `429` from `mirror.gcr.io` failed
   the 0.5.0 image build until it was re-run).

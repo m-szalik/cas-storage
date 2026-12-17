@@ -4,13 +4,16 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -358,6 +361,15 @@ func TestTaskLine(t *testing.T) {
 			"backup             failed     3 objects, 10 B sent, full, took 1m30s, finished 2026-12-16T07:01:30Z: broken pipe"},
 		{cas.TaskStatus{Name: "restore", State: "running", Detail: "full of docs", Started: start, Items: 5, Total: 10, Affected: 4, Bytes: 4096},
 			"restore            running    5/10 objects (50%), 4 new, 4.0 KiB received, full of docs, for 10s"},
+		{cas.TaskStatus{Name: "replicator", State: "working", Detail: "videos", Replication: &cas.ReplicationStatus{
+			Replicator: "videos", Kind: "mirror", Target: "cold", Labels: map[string]string{"kind": "video"},
+			Pending: cas.Usage{Count: 3, StoredBytes: 3072}, LagSeconds: 125, Copied: cas.Usage{Count: 7, StoredBytes: 7168},
+			Copies: &cas.Usage{Count: 7, StoredBytes: 7168}}},
+			"replicator         working    videos: -> cold (kind=video), 3 pending (3.0 KiB), lag 2m5s, 7 copied (7.0 KiB), 7 copies (7.0 KiB)"},
+		{cas.TaskStatus{Name: "replicator", State: "failing", Detail: "fallback:cold", Error: "s3: 503 SlowDown", Replication: &cas.ReplicationStatus{
+			Replicator: "fallback:cold", Kind: "fallback", Source: "local", Target: "cold", Pending: cas.Usage{Count: 1, StoredBytes: 10},
+			LagSeconds: 60, FailingSince: &start, RetryAt: &end}},
+			"replicator         failing    fallback:cold: local -> cold, 1 pending (10 B), lag 1m0s, 0 moved (0 B), failing since 2026-12-16T07:00:00Z (retry at 2026-12-16T07:01:30Z): s3: 503 SlowDown"},
 	} {
 		if got := taskLine(c.task, start.Add(10*time.Second)); got != c.want {
 			t.Errorf("taskLine = %q, want %q", got, c.want)
@@ -446,12 +458,109 @@ cas_backend_http_requests_total{namespace="n",backend="cold",type="s3",method="G
 cas_backend_http_requests_total{namespace="n",backend="cold",type="s3",method="GET",code="error"} 1
 cas_backend_network_sent_bytes_total{namespace="n",backend="cold",type="s3"} 4096
 cas_backend_network_received_bytes_total{namespace="n",backend="cold",type="s3"} 2100
+cas_replicator_up{namespace="n",replicator="videos",kind="mirror",target="cold"} 0
+cas_replicator_pending_objects{namespace="n",replicator="videos",kind="mirror",target="cold"} 4
+cas_replicator_pending_bytes{namespace="n",replicator="videos",kind="mirror",target="cold"} 4096
+cas_replicator_lag_seconds{namespace="n",replicator="videos",kind="mirror",target="cold"} 90
+cas_replicator_copied_total{namespace="n",replicator="videos",kind="mirror",target="cold"} 12
+cas_replicator_copied_bytes_total{namespace="n",replicator="videos",kind="mirror",target="cold"} 12288
+cas_replicator_removed_total{namespace="n",replicator="videos",kind="mirror",target="cold"} 1
+cas_replicator_failures_total{namespace="n",replicator="videos",kind="mirror",target="cold"} 0
 `
 	var out bytes.Buffer
 	if err := printMetricsSummary(&out, text); err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out.String(), "cold     s3    4    1       4ms  10ms    2.0 KiB  4.0 KiB  -       -          5         2       4.0 KiB  2.1 KiB") {
-		t.Fatalf("summary:\n%s", out.String())
+	for _, want := range []string{
+		"cold     s3    4    1       4ms  10ms    2.0 KiB  4.0 KiB  -       -          5         2       4.0 KiB  2.1 KiB",
+		"n          videos      cold    failing  4        4.0 KiB        1m30s  12      12.0 KiB      1        0",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Fatalf("summary lacks %q:\n%s", want, out.String())
+		}
+	}
+}
+
+func TestCLIPutMany(t *testing.T) {
+	var conns atomic.Int64
+	srv := httptest.NewUnstartedServer(testHandler(t))
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			conns.Add(1)
+		}
+	}
+	srv.Start()
+	t.Cleanup(srv.Close)
+	dir := t.TempDir()
+	var files []string
+	for i := range 20 {
+		f := filepath.Join(dir, fmt.Sprintf("f%02d.txt", i))
+		if err := os.WriteFile(f, []byte(fmt.Sprintf("file %d", i)), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		files = append(files, f)
+	}
+	out := mustRun(t, srv.URL, "from stdin", append([]string{"put", "-l", "batch=1", "-"}, files...)...)
+	lines := strings.Split(strings.TrimSpace(out), "\n")
+	if len(lines) != 21 || !strings.HasSuffix(lines[0], "  -") || !strings.HasSuffix(lines[20], "  "+files[19]) {
+		t.Fatalf("put of 21 files printed:\n%s", out)
+	}
+	hash, _, _ := strings.Cut(lines[5], "  ")
+	if got := mustRun(t, srv.URL, "", "labels", hash); got != "batch=1\n" {
+		t.Fatalf("labels of a put file = %q", got)
+	}
+	if n := conns.Load(); n > 3 { // one, or two when Go dials while the first returns to its pool
+		t.Fatalf("21 puts and their labels opened %d connections", n)
+	}
+	if _, err := run(t, srv.URL, "", "put", "-", "-"); err == nil || !strings.Contains(err.Error(), "more than once") {
+		t.Fatalf("put - - = %v", err)
+	}
+	if _, err := run(t, srv.URL, "", "put", files[0], filepath.Join(dir, "missing")); err == nil || !strings.Contains(err.Error(), "missing") {
+		t.Fatalf("put of a missing file = %v", err)
+	}
+}
+
+// A replicator shows in status (as a task) and in metrics (a table), from
+// the server's start.
+func TestCLIReplicator(t *testing.T) {
+	zero := cas.ByteSize(0)
+	auth, err := cas.Config{
+		Backends: map[string]cas.BackendConfig{"copies": {Type: "fs", Path: t.TempDir(), MinFree: &zero}},
+		Namespaces: map[string]cas.NamespaceConfig{"t": {Replicators: []cas.ReplicatorConfig{
+			{Name: "everything", Target: "copies"}}}},
+		Keys: []cas.KeyConfig{{Key: testKey, Namespace: "t",
+			Permissions: []cas.Permission{cas.PermRead, cas.PermCreate, cas.PermStatus}}},
+	}.Open(t.TempDir(), false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = auth.Close() })
+	srv := httptest.NewServer(cas.Handler(auth, slog.New(slog.DiscardHandler), true))
+	t.Cleanup(srv.Close)
+
+	if out := mustRun(t, srv.URL, "", "status"); !strings.Contains(out, "replicator         in_sync    everything: -> copies, 0 pending (0 B), 0 copied (0 B), 0 copies (0 B)") {
+		t.Fatalf("status of an idle replicator:\n%s", out)
+	}
+	mustRun(t, srv.URL, "replicate me", "put", "-")
+	out := mustRun(t, srv.URL, "", "status")
+	if !strings.Contains(out, "replicator         working    everything: -> copies, 1 pending (12 B), lag ") {
+		t.Fatalf("status of a working replicator:\n%s", out)
+	}
+	var st cas.Status
+	if err := json.Unmarshal([]byte(mustRun(t, srv.URL, "", "status", "--json")), &st); err != nil {
+		t.Fatal(err)
+	}
+	var repl *cas.ReplicationStatus
+	for _, k := range st.Namespace.Tasks {
+		if k.Name == "replicator" {
+			repl = k.Replication
+		}
+	}
+	if repl == nil || repl.Replicator != "everything" || repl.Kind != "mirror" || repl.Pending.Count != 1 {
+		t.Fatalf("status --json replication = %+v", repl)
+	}
+	if out := mustRun(t, srv.URL, "", "metrics"); !strings.Contains(out, "NAMESPACE  REPLICATOR  TARGET  STATE    PENDING") ||
+		!strings.Contains(out, "t          everything  copies  working  1") {
+		t.Fatalf("metrics:\n%s", out)
 	}
 }

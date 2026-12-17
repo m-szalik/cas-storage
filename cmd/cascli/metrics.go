@@ -127,6 +127,9 @@ func printMetricsSummary(w io.Writer, text string) error {
 	reqs := map[reqKey]float64{}
 	lats := map[string]*lat{}
 	backends := map[string]*backendSummary{}
+	type replKey struct{ ns, name string }
+	repls := map[replKey]map[string]float64{} // metric (without cas_replicator_) -> value
+	replTargets := map[replKey]string{}
 	db := &lat{buckets: map[float64]float64{}}
 	var inFlight, maxMinute, maxEver, in, out float64
 	for _, s := range parseMetrics(text) {
@@ -165,6 +168,14 @@ func printMetricsSummary(w io.Writer, text string) error {
 			b.recv += s.value
 		case base == "cas_db_commit_duration_seconds":
 			db.add(s.name, s)
+		}
+		if strings.HasPrefix(s.name, "cas_replicator_") && s.labels["replicator"] != "" {
+			k := replKey{s.labels["namespace"], s.labels["replicator"]}
+			if repls[k] == nil {
+				repls[k] = map[string]float64{}
+			}
+			repls[k][strings.TrimPrefix(s.name, "cas_replicator_")] = s.value
+			replTargets[k] = s.labels["target"]
 		}
 		switch s.name {
 		case "cas_http_requests_in_flight":
@@ -241,6 +252,30 @@ func printMetricsSummary(w io.Writer, text string) error {
 			}
 			_, _ = fmt.Fprintf(tw, "%s\t%s\t%.0f\t%.0f\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n", n, b.typ, b.ops, b.errors, avg, p,
 				humanBytes(int64(b.read)), humanBytes(int64(b.written)), fsyncs, fsyncAvg, requests, failed, sent, recv)
+		}
+	}
+	if len(repls) > 0 {
+		_, _ = fmt.Fprintln(tw, "\nNAMESPACE\tREPLICATOR\tTARGET\tSTATE\tPENDING\tPENDING BYTES\tLAG\tCOPIED\tCOPIED BYTES\tREMOVED\tFAILED")
+		keys := make([]replKey, 0, len(repls))
+		for k := range repls {
+			keys = append(keys, k)
+		}
+		sort.Slice(keys, func(i, j int) bool {
+			return keys[i].ns+" "+keys[i].name < keys[j].ns+" "+keys[j].name
+		})
+		for _, k := range keys {
+			m := repls[k]
+			state := "failing"
+			switch {
+			case m["up"] == 0:
+			case m["pending_objects"] > 0:
+				state = "working"
+			default:
+				state = "in_sync"
+			}
+			_, _ = fmt.Fprintf(tw, "%s\t%s\t%s\t%s\t%.0f\t%s\t%s\t%.0f\t%s\t%.0f\t%.0f\n", k.ns, k.name, replTargets[k], state,
+				m["pending_objects"], humanBytes(int64(m["pending_bytes"])), (time.Duration(m["lag_seconds"]) * time.Second).String(),
+				m["copied_total"], humanBytes(int64(m["copied_bytes_total"])), m["removed_total"], m["failures_total"])
 		}
 	}
 	if db.count > 0 {

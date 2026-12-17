@@ -39,10 +39,10 @@ func moverStore(t *testing.T, root string) (*Store, *FSBackend, plainMem) {
 	err = s.SetBackends([]BackendSpec{
 		{Name: "archive", Type: "fs", Backend: archive},
 		{Name: "plain", Type: "mem", Backend: plain},
-	}, "", nil, []Rule{
+	}, "", []Rule{
 		{Labels: map[string]string{"tier": "archive"}, Backend: "archive"},
 		{Labels: map[string]string{"tier": "plain"}, Backend: "plain"},
-	})
+	}, nil)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -117,9 +117,6 @@ type MoverConfig struct {
 type RuleConfig struct {
 	Labels  map[string]string `yaml:"labels"`
 	Backend string            `yaml:"backend"`
-	// Mirror are backends keeping extra copies of the objects the rule
-	// places; unset means the namespace's mirror, [] none.
-	Mirror []string `yaml:"mirror"`
 }
 
 // Mover defaults.
@@ -142,9 +139,18 @@ type NamespaceConfig struct {
 	// Objects no rule places stay inline when small enough, else go to the
 	// default backend.
 	Rules []RuleConfig `yaml:"rules"`
-	// Mirror are backends keeping extra copies of every object (a rule's
-	// mirror replaces it for the objects the rule places).
-	Mirror []string `yaml:"mirror"`
+	// Replicators keep a copy of the objects their labels match on their
+	// target backend.
+	Replicators []ReplicatorConfig `yaml:"replicators"`
+}
+
+// ReplicatorConfig is a mirror replicator: the objects carrying every label
+// of Labels (an empty value matches any value; none: all) get a copy on the
+// backend Target.
+type ReplicatorConfig struct {
+	Name   string            `yaml:"name"`
+	Labels map[string]string `yaml:"labels"`
+	Target string            `yaml:"target"`
 }
 
 // KeyConfig is one API key, bound to exactly one namespace.
@@ -433,7 +439,11 @@ func (c Config) setBackends(s *Store, name string, ns NamespaceConfig) error {
 	for i, r := range ns.Rules {
 		rules[i] = Rule(r)
 	}
-	return s.SetBackends(specs, def, ns.Mirror, rules)
+	repls := make([]Replicator, len(ns.Replicators))
+	for i, r := range ns.Replicators {
+		repls[i] = Replicator(r)
+	}
+	return s.SetBackends(specs, def, rules, repls)
 }
 
 // backendTLS answers the TLS config of a remote backend: the CA file's

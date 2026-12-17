@@ -45,12 +45,10 @@ type BackendSpec struct {
 }
 
 // Rule places the objects carrying every label of Labels (an empty value
-// matches any value) on the backend Backend, with extra copies on the
-// backends of Mirror (nil: the namespace's mirror, empty: none).
+// matches any value) on the backend Backend.
 type Rule struct {
 	Labels  map[string]string
 	Backend string
-	Mirror  []string
 }
 
 // VolumeBackend is a Backend that can tell the size and free space of its
@@ -109,19 +107,17 @@ func (b *storeBackend) plainOnly() bool {
 	return ok && p.PlainOnly()
 }
 
-// rule is a Rule with its backends resolved.
+// rule is a Rule with its backend resolved.
 type rule struct {
-	labels    map[string]string
-	loc       uint8
-	mirrors   []uint8
-	ownMirror bool // mirrors replace the namespace's
+	labels map[string]string
+	loc    uint8
 }
 
 // SetBackends gives the store its backends besides "local", the one new
 // objects go to (defaultName, "" for local) and the placement rules. Call it
 // once, after New and before the store is used. It fails when an object is
 // on a backend no longer configured.
-func (s *Store) SetBackends(specs []BackendSpec, defaultName string, mirror []string, rules []Rule) error {
+func (s *Store) SetBackends(specs []BackendSpec, defaultName string, rules []Rule, replicators []Replicator) error {
 	ids := map[string]uint8{}
 	err := s.update(func(tx *bolt.Tx) error {
 		meta := tx.Bucket(metaBucket)
@@ -202,24 +198,6 @@ func (s *Store) SetBackends(specs []BackendSpec, defaultName string, mirror []st
 		}
 		b.fallback = fb.loc
 	}
-	mirrors := func(names []string) ([]uint8, error) {
-		var locs []uint8
-		for _, n := range names {
-			b, ok := byName[n]
-			if !ok {
-				return nil, fmt.Errorf("mirror backend %q is not configured", n)
-			}
-			if !slices.Contains(locs, b.loc) {
-				locs = append(locs, b.loc)
-			}
-		}
-		return locs, nil
-	}
-	var err2 error
-	if s.mirrors, err2 = mirrors(mirror); err2 != nil {
-		return fmt.Errorf("cas: %w", err2)
-	}
-	s.anyMirror = len(s.mirrors) > 0
 	s.rules = nil
 	for i, r := range rules {
 		b, ok := byName[r.Backend]
@@ -234,14 +212,9 @@ func (s *Store) SetBackends(specs []BackendSpec, defaultName string, mirror []st
 				return fmt.Errorf("cas: rule #%d: invalid label %q", i+1, k)
 			}
 		}
-		ru := rule{labels: r.Labels, loc: b.loc, ownMirror: r.Mirror != nil}
-		if ru.mirrors, err2 = mirrors(r.Mirror); err2 != nil {
-			return fmt.Errorf("cas: rule #%d: %w", i+1, err2)
-		}
-		s.anyMirror = s.anyMirror || len(ru.mirrors) > 0
-		s.rules = append(s.rules, ru)
+		s.rules = append(s.rules, rule{labels: r.Labels, loc: b.loc})
 	}
-	return nil
+	return s.setReplicators(replicators, byName)
 }
 
 // backend answers the backend of loc (not locInline).
@@ -256,29 +229,25 @@ func (s *Store) backend(loc uint8) (*storeBackend, error) {
 // placement answers where an object belongs: the backend of the first rule
 // its labels match (a drained one does not count), else inline when it is
 // small enough, else the default backend; and the backends keeping its
-// mirror copies: the rule's, else the namespace's (drained ones and the
-// primary left out).
+// mirror copies: the targets of the replicators its labels match (but the
+// primary).
 func (s *Store) placement(size int64, labels map[string]string) (primary uint8, mirrors []uint8) {
-	primary, mirrors = s.defaultLoc, s.mirrors
+	primary = s.defaultLoc
 	if s.InlineMaxSize > 0 && size <= s.InlineMaxSize {
 		primary = locInline
 	}
 	for _, r := range s.rules {
 		if !s.backends[r.loc].Drain && matchLabels(labels, r.labels) {
 			primary = r.loc
-			if r.ownMirror {
-				mirrors = r.mirrors
-			}
 			break
 		}
 	}
-	var out []uint8
-	for _, m := range mirrors {
-		if m != primary && !s.backends[m].Drain {
-			out = append(out, m)
+	for _, r := range s.replicators {
+		if r.target != primary && r.wants(labels) && !slices.Contains(mirrors, r.target) {
+			mirrors = append(mirrors, r.target)
 		}
 	}
-	return primary, out
+	return primary, mirrors
 }
 
 // matchLabels reports whether labels carry every selector (an empty value

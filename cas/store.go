@@ -38,11 +38,11 @@ var (
 // the staged uploads are kept under a local root directory (a PV mount).
 type Store struct {
 	// backends by loc: "local" and the configured ones (SetBackends).
-	backends   map[uint8]*storeBackend
-	defaultLoc uint8 // where new objects go
-	rules      []rule
-	mirrors    []uint8 // the namespace's mirror backends
-	anyMirror  bool    // the namespace or a rule has mirror backends
+	backends    map[uint8]*storeBackend
+	defaultLoc  uint8 // where new objects go
+	rules       []rule
+	replicators []*replicator // by name
+	anyMirror   bool          // a replicator is a mirror one
 	// moveQ has the objects whose labels changed, for the mover; past its
 	// size moveRescan asks for a full scan.
 	moveQ      chan string
@@ -199,8 +199,13 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 			return "", 0, false, err
 		}
 		rec := record{loc: locInline, gzip: gz, size: size, stored: int64(len(data)), mtime: now}
+		d := pendingDelta{}
 		err = s.batch(func(tx *bolt.Tx) error {
+			clear(d)
 			if err := putInline(tx, hash, rec, data); err != nil {
+				return err
+			}
+			if err := s.enqueueNew(tx, d, hash, rec, nil); err != nil {
 				return err
 			}
 			return logChange(tx, opPut, hash)
@@ -209,9 +214,7 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 			return "", 0, false, fmt.Errorf("cas: catalog: %w", err)
 		}
 		s.counts.apply(nil, &rec)
-		if s.anyMirror {
-			s.notifyMove(hash) // its mirror copies
-		}
+		d.apply()
 		return hash, size, false, nil
 	}
 	// Blob first, record second: a crash in between leaves an orphan blob,
@@ -221,8 +224,13 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 		return "", 0, false, err
 	}
 	rec.mtime = now
+	d := pendingDelta{}
 	err = s.batch(func(tx *bolt.Tx) error {
+		clear(d)
 		if err := putRecord(tx, hash, rec); err != nil {
+			return err
+		}
+		if err := s.enqueueNew(tx, d, hash, rec, nil); err != nil {
 			return err
 		}
 		return logChange(tx, opPut, hash)
@@ -232,9 +240,7 @@ func (s *Store) Put(r io.Reader) (hash string, size int64, existed bool, err err
 		return "", 0, false, fmt.Errorf("cas: catalog: %w", err)
 	}
 	s.counts.apply(nil, &rec)
-	if rec.fallback || s.anyMirror {
-		s.notifyMove(hash) // to its backend, its mirror copies
-	}
+	d.apply()
 	return hash, size, false, nil
 }
 
@@ -362,7 +368,6 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 		var rec record
 		var found bool
 		var data []byte
-		var cs []blobCopy
 		err := s.db.View(func(tx *bolt.Tx) (err error) {
 			if rec, found, err = getRecord(tx, hash); err != nil || !found {
 				return err
@@ -370,8 +375,7 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 			if rec.loc == locInline {
 				data = bytes.Clone(tx.Bucket(blobsBucket).Get(hashKey(hash)))
 			}
-			cs, err = getCopies(tx, hash)
-			return err
+			return nil
 		})
 		if err != nil {
 			return nil, ObjectInfo{}, err
@@ -393,7 +397,7 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 			return r, info, nil
 		}
 		// The primary copy failed: a mirror copy, when there is one.
-		for _, c := range cs {
+		for _, c := range rec.copies {
 			if r, cerr := s.openBlob(hash, c.loc, c.gzip); cerr == nil {
 				return r, info, nil
 			}
@@ -446,13 +450,10 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 	}
 	// Record and labels first, blob second: a crash in between leaves an
 	// orphan blob, never a record without its blob.
-	var cs []blobCopy
+	d := pendingDelta{}
 	err = s.batch(func(tx *bolt.Tx) error {
-		var err error
-		if cs, err = getCopies(tx, hash); err != nil {
-			return err
-		}
-		if err := putCopies(tx, hash, nil); err != nil {
+		clear(d)
+		if err := s.dequeueAll(tx, d, hash); err != nil {
 			return err
 		}
 		if err := putLabels(tx, hash, nil); err != nil {
@@ -470,9 +471,9 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 		return 0, false, err
 	}
 	s.counts.apply(&rec, nil)
-	s.counts.applyCopies(cs, nil)
+	d.apply()
 	s.dropBlob(rec.loc, Blob{Hash: hash, Gzip: rec.gzip})
-	for _, c := range cs {
+	for _, c := range rec.copies {
 		s.dropBlob(c.loc, c.blob(hash))
 	}
 	return rec.size, true, nil

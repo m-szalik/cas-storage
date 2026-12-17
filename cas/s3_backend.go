@@ -77,11 +77,20 @@ func NewS3Backend(cfg S3Config) (*S3Backend, error) {
 	return &S3Backend{cfg: cfg, base: base, client: cfg.Client}, nil
 }
 
+// backendIdleConns is how many idle connections a remote backend keeps:
+// enough for the requests running at once (uploads, the mover, the
+// replicators), so that each finds a connection instead of opening one
+// (Go's default keeps 2).
+const backendIdleConns = 64
+
 // backendTransport is an HTTP transport for remote backends: timeouts on
-// connecting and on waiting for an answer, none on a transfer.
+// connecting and on waiting for an answer, none on a transfer; idle
+// connections kept for the next requests.
 func backendTransport(tlsCfg *tls.Config) *http.Transport {
 	t := http.DefaultTransport.(*http.Transport).Clone()
 	t.ResponseHeaderTimeout = time.Minute
+	t.MaxIdleConns = backendIdleConns
+	t.MaxIdleConnsPerHost = backendIdleConns
 	if tlsCfg != nil {
 		t.TLSClientConfig = tlsCfg
 	}

@@ -260,9 +260,9 @@ keys:
 ### Backends
 
 Object files may live on several backends, e.g. volumes on different disks;
-rules move objects between them by their labels, in the background. Objects
-can be mirrored to more backends, and a backend can have a fallback that
-takes new objects while it is unavailable.
+rules move objects between them by their labels, in the background.
+Replicators keep copies of objects on more backends, and a backend can have
+a fallback that takes new objects while it is unavailable.
 
 ```yaml
 backends:
@@ -291,14 +291,17 @@ mover:
 namespaces:
   docs:
     backend: archive        # optional, overrides default_backend
-    mirror: [cold]          # optional: extra copies of every object there
-    rules:                  # the first that matches wins
+    rules:                  # where objects belong; the first that matches wins
       - labels: {tier: archive}           # every label must match
         backend: archive
-        mirror: [cold, remote]            # replaces the namespace's mirror for these
       - labels: {kind: video, year: ""}   # "" = any value
         backend: archive
-        mirror: []                        # no copies of these
+    replicators:            # extra copies; every one that matches works
+      - name: offsite
+        target: remote                    # no labels: every object
+      - name: videos
+        labels: {kind: video}
+        target: cold
 ```
 
 1. Where an object belongs: the backend of the first rule its labels match,
@@ -354,31 +357,50 @@ namespaces:
    | `cas_backend_http_requests_total{method,code}`, `cas_backend_http_request_duration_seconds{method}` | `s3`, `cas` | requests by status code (`error`: no answer: network, TLS, timeout), time to the response headers |
    | `cas_backend_network_sent_bytes_total`, `cas_backend_network_received_bytes_total` | `s3`, `cas` | request and response body bytes |
    | `cas_db_commits_total`, `cas_db_commit_duration_seconds` | catalog database | commits of `store.db` (inline objects included), each with its fsyncs, from the first change to the end |
-12. Mirror: `mirror` of a namespace names backends keeping an extra copy of
-   each object besides where it belongs; a rule's `mirror` replaces it for
-   the objects the rule places (`[]`: none), a rule without one keeps it.
-   Inline objects are mirrored too, as files. The mover adds the copies
-   (new objects right after they are stored) and removes those no longer
-   wanted; a mirror that cannot take a copy pauses it like a move. Reads use
-   the object's own copy and a mirror copy only when that fails. When a rule
-   moves an object onto one of its mirrors, the mirror copy becomes its own
-   copy. A drained backend keeps no copies; a backend holding copies cannot
-   be removed from the config, like one holding objects.
-13. Fallback: `fallback` of a backend names the backend new objects (`PUT
+12. Replicators: each keeps a copy of the objects its `labels` match (none:
+   every object) on its `target` backend, besides where the object belongs
+   (a target that is where the object belongs needs no copy). An object
+   matching several replicators gets a copy on each target, one per backend.
+   Inline objects are copied too, as files. Names: `a-z`, `0-9`, `_`, `-`;
+   the target may not be drained.
+13. Each replicator has its own queue of pending objects in `store.db`
+   (bucket `pending`, kept across restarts) and its own worker, so a target
+   that is down holds up only its replicator. New objects are queued in the
+   commit that stores them; label changes and the mover's full scans queue
+   the objects that lack a copy, and the mover removes copies no longer
+   wanted. The worker takes the oldest first (through `rate_limit`); a
+   target that cannot take a copy makes it `failing` and it retries 5
+   minutes later. Reads use the object's own copy, and a copy only when that
+   fails. When a rule moves an object onto a target, the copy becomes its
+   own; a backend holding copies cannot be removed from the config, like one
+   holding objects.
+14. Fallback: `fallback` of a backend names the backend new objects (`PUT
    /objects`, `POST /restore`) go to while it fails to take them: any error
    but a refusal of that object (network, TLS, timeout, `5xx`, `min_free`).
-   After a failure new objects skip it for 30 seconds. The mover moves them
-   to their backend once it takes objects again (until then it pauses and
-   retries every 5 minutes). When the fallback is also a mirror, the object
-   stays there as the mirror copy. The fallback may not be the backend itself
-   or a drained one; mirrors have no fallback (a mirror that is down gets its
-   copies later).
-14. `cascli status` shows the mirror copies, the objects waiting on a
-   fallback, and per backend its fallback and whether it is `unavailable`;
-   `cascli find` shows an object's storage as `cold+archive` (on `cold`,
-   mirrored to `archive`), with `!` while it is on a fallback. Metrics:
-   `cas_mirror_copies`, `cas_mirror_stored_bytes`, `cas_fallback_objects`;
-   `cas_backend_objects` counts the mirror copies on a backend too.
+   After a failure new objects skip it for 30 seconds. Each backend with a
+   fallback has a replicator `fallback:<backend>` that moves those objects
+   where they belong once the backend takes objects again. When the fallback
+   is also a replicator's target, the object stays there as its copy. The
+   fallback may not be the backend itself or a drained one.
+15. `cascli status` lists every replicator as a task `replicator`, from
+   start, with its state: `in_sync` (nothing pending), `working`, `failing`
+   (since when, why, next retry); and its pending objects and bytes, lag (how
+   long the oldest pending object waits), copies made and removed since
+   start, and (mirror) the copies on its target. `/status` has the same under
+   `tasks[].replication`. It also shows the objects waiting on a fallback,
+   and per backend its fallback and whether it is `unavailable`. `cascli
+   find` shows an object's storage as `cold+archive` (on `cold`, copied to
+   `archive`), with `!` while it is on a fallback.
+16. Metrics per replicator (labels `namespace`, `replicator`, `kind` `mirror`
+   or `fallback`, `target`), also as a table in `cascli metrics`:
+   `cas_replicator_up` (0 while failing), `cas_replicator_pending_objects`,
+   `cas_replicator_pending_bytes`, `cas_replicator_lag_seconds`,
+   `cas_replicator_copied_total`, `cas_replicator_copied_bytes_total`,
+   `cas_replicator_removed_total`, `cas_replicator_failures_total`,
+   `cas_replicator_last_success_timestamp_seconds`, `cas_replicator_copies`
+   (mirror). Totals: `cas_mirror_copies`, `cas_mirror_stored_bytes`,
+   `cas_fallback_objects`; `cas_backend_objects` counts the copies on a
+   backend too.
 
 Objects stored before namespaces existed sit in `<STORAGE_DIR>/objects`; to
 keep serving them, give one namespace `path: <STORAGE_DIR>`. A namespace path
@@ -439,6 +461,7 @@ readable by others.
 
 ```sh
 hash=$(cascli put report.pdf -l kind=pdf -l year=2026)   # or: cascli put - < file
+cascli put *.pdf -l kind=pdf               # "<hash>  <file>" lines, one connection for all
 cascli get "$hash" -o report.pdf          # stdout without -o
 cascli exists "$hash"                     # exit 0 present, 1 absent
 cascli labels "$hash"                     # key=value lines

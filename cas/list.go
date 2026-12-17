@@ -83,11 +83,7 @@ func (s *Store) List(o ListOptions) (ListPage, error) {
 			if r.loc != locInline {
 				e.Storage, e.Backend = "file", s.locName(r.loc)
 			}
-			cs, err := getCopies(tx, hash)
-			if err != nil {
-				return false, err
-			}
-			for _, c := range cs {
+			for _, c := range r.copies {
 				e.Mirrors = append(e.Mirrors, s.locName(c.loc))
 			}
 			e.Fallback = r.fallback

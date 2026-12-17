@@ -934,7 +934,7 @@ components:
                     format: int64
             tasks:
               type: array
-              description: Background tasks and backups of the namespace, in memory since start, running ones and the last finished run of each name.
+              description: Background tasks and backups of the namespace, in memory since start, running ones and the last finished run of each name; and every replicator (task replicator), always.
               items:
                 $ref: "#/components/schemas/Task"
     Task:
@@ -943,13 +943,14 @@ components:
       properties:
         name:
           type: string
-          description: compress-existing, collect-orphans, move-objects, backup or restore.
+          description: compress-existing, collect-orphans, move-objects, backup, restore or replicator.
         state:
           type: string
-          enum: [running, paused, done, failed, cancelled]
+          enum: [running, paused, done, failed, cancelled, in_sync, working, failing]
+          description: A replicator is in_sync (nothing pending), working or failing (its target does not take objects).
         detail:
           type: string
-          description: 'backup: full, or incremental since a token; ", without blobs". restore: kind, namespace and since of the backup.'
+          description: 'backup: full, or incremental since a token; ", without blobs". restore: kind, namespace and since of the backup. replicator: its name.'
         started:
           type: string
           format: date-time
@@ -978,7 +979,61 @@ components:
           description: Objects skipped after an error.
         error:
           type: string
-          description: Why the task failed, or why it is paused.
+          description: Why the task failed, or why it is paused or failing.
+        replication:
+          $ref: "#/components/schemas/Replication"
+    Replication:
+      type: object
+      description: The state of a replicator (task replicator).
+      required: [replicator, kind, target, pending, lag_seconds, copied, removed, failed]
+      properties:
+        replicator:
+          type: string
+          description: Its name; fallback:<backend> for the fallback replicator of a backend.
+        kind:
+          type: string
+          enum: [mirror, fallback]
+        source:
+          type: string
+          description: 'fallback: the fallback backend the objects wait on.'
+        target:
+          type: string
+          description: 'mirror: the backend keeping the copies. fallback: the backend the objects belong on.'
+        labels:
+          type: object
+          additionalProperties:
+            type: string
+          description: 'mirror: the labels of the objects it copies (none: all).'
+        copies:
+          $ref: "#/components/schemas/Usage"
+          description: 'mirror: the copies on the target.'
+        pending:
+          $ref: "#/components/schemas/Usage"
+          description: Objects waiting for it, and their stored bytes.
+        lag_seconds:
+          type: number
+          description: How long the oldest pending object waits.
+        copied:
+          $ref: "#/components/schemas/Usage"
+          description: Copies made (fallback, objects moved) since start.
+        removed:
+          type: integer
+          format: int64
+          description: Copies no longer wanted removed since start.
+        failed:
+          type: integer
+          format: int64
+          description: Objects skipped after an error since start.
+        failing_since:
+          type: string
+          format: date-time
+          description: The target has not taken an object since then (the task's error tells why).
+        retry_at:
+          type: string
+          format: date-time
+        last_success:
+          type: string
+          format: date-time
 
   responses:
     BadRequest:
