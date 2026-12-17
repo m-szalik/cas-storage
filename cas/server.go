@@ -161,6 +161,13 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 				http.NotFound(w, r)
 				return
 			}
+			if errors.Is(err, ErrUnavailable) {
+				log.Warn("open object", "namespace", accessOf(r).namespace, "hash", hash, "err", err)
+				// As long as new objects skip a backend that failed.
+				w.Header().Set("Retry-After", strconv.Itoa(int(unavailableFor/time.Second)))
+				http.Error(w, "backend unavailable, try again later", http.StatusServiceUnavailable)
+				return
+			}
 			log.Error("open object", "namespace", accessOf(r).namespace, "hash", hash, "err", err)
 			http.Error(w, "open failed", http.StatusInternalServerError)
 			return

@@ -22,8 +22,8 @@ before; every route works on the key's namespace only.
 | Method | Path | Permission | Result |
 |---|---|---|---|
 | `PUT` | `/objects` | `CREATE` | stores the request body; `201` new / `200` already present; JSON `{"hash","size","existed"}`, `Location: /objects/<hash>`; `413` over the namespace's `max_upload_size` |
-| `GET` | `/objects/{hash}` | `READ` | streams the object (Range and conditional requests supported); `404` if absent |
-| `HEAD` | `/objects/{hash}` | `READ` | existence and size |
+| `GET` | `/objects/{hash}` | `READ` | streams the object (Range and conditional requests supported); `404` if absent; `503` with `Retry-After: 30` while the backend holding it (and every copy) does not answer |
+| `HEAD` | `/objects/{hash}` | `READ` | existence and size; `503` as `GET` |
 | `DELETE` | `/objects/{hash}?unused_before=<RFC 3339>` | `DELETE` | only with `STORAGE_ALLOW_DELETE=true`: removes the object (and its labels) unless it was put at or after that time; `200 {"size","deleted"}`, `404` if absent |
 | `GET` | `/objects/{hash}/labels` | `READ` | `200 {"key":"value",...}` (`{}` when none); `404` if absent |
 | `PUT` | `/objects/{hash}/labels` | `LABEL` | replaces all the labels with the JSON body `{"key":"value",...}` (`{}` removes them) in one commit; `204`; `404` if absent |
@@ -384,7 +384,9 @@ namespaces:
    fallback may not be the backend itself or a drained one.
 15. `cascli status` lists every replicator as a task `replicator`, from
    start, with its state: `in_sync` (nothing pending), `working`, `failing`
-   (since when, why, next retry); and its pending objects and bytes, lag (how
+   (since when, why, next retry: 10 s after the first failure, twice as long
+   after each further one, at most 5 minutes; a success starts over); and its
+   pending objects and bytes, lag (how
    long the oldest pending object waits), copies made and removed since
    start, and (mirror) the copies on its target. `/status` has the same under
    `tasks[].replication`. It also shows the objects waiting on a fallback,

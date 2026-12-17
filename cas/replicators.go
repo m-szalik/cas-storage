@@ -80,8 +80,36 @@ type replicator struct {
 	copied, copiedBytes   int64 // copies made (fallback: objects moved)
 	removed, failed       int64
 	failingSince, retryAt time.Time
+	failures              int // failed rounds in a row
 	lastSuccess           time.Time
 	lastErr               string
+}
+
+// ReplicateRetryMin is how long a replicator waits after its first failure;
+// each further failure in a row doubles the wait, up to MovePauseRetry.
+var ReplicateRetryMin = 10 * time.Second
+
+// retryDelay answers the wait after failures failed rounds in a row.
+func retryDelay(failures int) time.Duration {
+	d := ReplicateRetryMin
+	for i := 1; i < failures && d < MovePauseRetry; i++ {
+		d *= 2
+	}
+	return min(d, MovePauseRetry)
+}
+
+// fail records a failed round and answers the wait before the next one.
+func (r *replicator) fail(err error) time.Duration {
+	now := time.Now().UTC()
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.failingSince.IsZero() {
+		r.failingSince = now
+	}
+	r.failures++
+	d := retryDelay(r.failures)
+	r.retryAt, r.lastErr = now.Add(d), err.Error()
+	return d
 }
 
 // fallbackName names the fallback replicator of backend.
@@ -363,8 +391,9 @@ func (s *Store) runReplicators(ctx context.Context, log *slog.Logger) {
 }
 
 // runReplicator drains r's queue whenever it gets work, until ctx is done; a
-// backend that cannot take an object makes it fail until a retry
-// MovePauseRetry later succeeds.
+// backend that cannot take an object makes it fail until a retry succeeds,
+// ReplicateRetryMin later, then twice as long each time, up to
+// MovePauseRetry.
 func (s *Store) runReplicator(ctx context.Context, log *slog.Logger, r *replicator) {
 	for {
 		err := s.replicate(ctx, log, r)
@@ -372,8 +401,11 @@ func (s *Store) runReplicator(ctx context.Context, log *slog.Logger, r *replicat
 			return
 		}
 		if err != nil {
-			log.Warn("replication failing", "target", s.locName(r.target), "err", err, "retry_in", MovePauseRetry.String())
-			t := time.NewTimer(MovePauseRetry)
+			r.mu.Lock()
+			delay := time.Until(r.retryAt)
+			r.mu.Unlock()
+			log.Warn("replication failing", "target", s.locName(r.target), "err", err, "retry_in", delay.Round(time.Second).String())
+			t := time.NewTimer(delay)
 			select {
 			case <-ctx.Done():
 				t.Stop()
@@ -391,8 +423,17 @@ func (s *Store) runReplicator(ctx context.Context, log *slog.Logger, r *replicat
 }
 
 // replicate works on r's pending objects, oldest first, until none is left
-// or a backend cannot take one for now (answered as the error).
+// or a backend cannot take one for now (answered as the error, which makes r
+// failing until a later round succeeds).
 func (s *Store) replicate(ctx context.Context, log *slog.Logger, r *replicator) error {
+	err := s.replicateQueue(ctx, log, r)
+	if err != nil && ctx.Err() == nil {
+		r.fail(err)
+	}
+	return err
+}
+
+func (s *Store) replicateQueue(ctx context.Context, log *slog.Logger, r *replicator) error {
 	for {
 		batch, err := s.oldestPending(r, pendingBatch)
 		if err != nil || len(batch) == 0 {
@@ -420,6 +461,7 @@ func (s *Store) replicate(ctx context.Context, log *slog.Logger, r *replicator) 
 				r.copiedBytes += bytes
 				r.removed += removed
 				r.lastSuccess, r.failingSince, r.retryAt, r.lastErr = now, time.Time{}, time.Time{}, ""
+				r.failures = 0
 			}
 			r.mu.Unlock()
 			if err != nil {
@@ -444,15 +486,6 @@ func (s *Store) replicate(ctx context.Context, log *slog.Logger, r *replicator) 
 			d.apply()
 		}
 		if failure != nil {
-			if ctx.Err() == nil {
-				now := time.Now().UTC()
-				r.mu.Lock()
-				if r.failingSince.IsZero() {
-					r.failingSince = now
-				}
-				r.retryAt, r.lastErr = now.Add(MovePauseRetry), failure.Error()
-				r.mu.Unlock()
-			}
 			return failure
 		}
 	}

@@ -121,7 +121,11 @@ func (s *S3Backend) do(method, key string, query url.Values, body io.Reader, siz
 		req.Header[k] = v
 	}
 	signV4(req, s.cfg.AccessKey, s.cfg.SecretKey, s.cfg.Region, time.Now())
-	return s.client.Do(req)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, unavailableError{err}
+	}
+	return resp, nil
 }
 
 // s3Error describes a failed answer, with S3's error code when it gave one.
@@ -136,9 +140,9 @@ func s3Error(op string, resp *http.Response) error {
 	}
 	data, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if xml.Unmarshal(data, &e) == nil && e.Code != "" {
-		return fmt.Errorf("cas: s3 %s: %s: %s %s", op, resp.Status, e.Code, e.Message)
+		return unavailableIf(resp.StatusCode, fmt.Errorf("cas: s3 %s: %s: %s %s", op, resp.Status, e.Code, e.Message))
 	}
-	return fmt.Errorf("cas: s3 %s: %s", op, resp.Status)
+	return unavailableIf(resp.StatusCode, fmt.Errorf("cas: s3 %s: %s", op, resp.Status))
 }
 
 func (s *S3Backend) Import(p string, b Blob, mtime time.Time) error {

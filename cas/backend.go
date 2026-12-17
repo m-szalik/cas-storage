@@ -2,9 +2,32 @@ package cas
 
 import (
 	"context"
+	"errors"
 	"io"
+	"net/http"
 	"time"
 )
+
+// ErrUnavailable is matched (errors.Is) by a backend's failure to answer at
+// all: network, TLS, timeout, an overloaded or failing server (429, 5xx).
+// The blob may well be there: asking again later can succeed.
+var ErrUnavailable = errors.New("backend unavailable")
+
+// unavailableError marks err as ErrUnavailable, keeping its message.
+type unavailableError struct{ err error }
+
+func (e unavailableError) Error() string        { return e.err.Error() }
+func (e unavailableError) Unwrap() error        { return e.err }
+func (e unavailableError) Is(target error) bool { return target == ErrUnavailable }
+
+// unavailableIf marks err as ErrUnavailable when status says the server
+// could not answer now.
+func unavailableIf(status int, err error) error {
+	if status == http.StatusTooManyRequests || status >= http.StatusInternalServerError {
+		return unavailableError{err}
+	}
+	return err
+}
 
 // Blob names one stored form of an object: its plain bytes or, with Gzip,
 // their gzip compression.

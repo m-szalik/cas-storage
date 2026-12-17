@@ -397,14 +397,22 @@ func (s *Store) Open(hash string) (io.ReadSeekCloser, ObjectInfo, error) {
 			return r, info, nil
 		}
 		// The primary copy failed: a mirror copy, when there is one.
+		var copyErr error
 		for _, c := range rec.copies {
-			if r, cerr := s.openBlob(hash, c.loc, c.gzip); cerr == nil {
+			r, cerr := s.openBlob(hash, c.loc, c.gzip)
+			if cerr == nil {
 				return r, info, nil
+			}
+			if errors.Is(cerr, ErrUnavailable) {
+				copyErr = cerr
 			}
 		}
 		if errors.Is(err, ErrNotFound) {
 			if attempt < 2 {
 				continue
+			}
+			if copyErr != nil {
+				return nil, ObjectInfo{}, copyErr // readable once that backend is back
 			}
 			return nil, ObjectInfo{}, fmt.Errorf("%w: %s", errBlobMissing, hash)
 		}

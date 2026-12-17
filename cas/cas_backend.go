@@ -72,7 +72,7 @@ func (c *CASBackend) do(method, path string, body io.Reader, size int64, header 
 	req.Header.Set("X-API-Key", c.key)
 	resp, err := c.client.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("cas: remote cas %s: %w", method, err)
+		return nil, unavailableError{fmt.Errorf("cas: remote cas %s: %w", method, err)}
 	}
 	return resp, nil
 }
@@ -84,7 +84,7 @@ func casError(op string, resp *http.Response) error {
 		return ErrNotFound
 	}
 	msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-	return fmt.Errorf("cas: remote cas %s: %s: %s", op, resp.Status, strings.TrimSpace(string(msg)))
+	return unavailableIf(resp.StatusCode, fmt.Errorf("cas: remote cas %s: %s: %s", op, resp.Status, strings.TrimSpace(string(msg))))
 }
 
 func (c *CASBackend) Import(path string, b Blob, _ time.Time) error {

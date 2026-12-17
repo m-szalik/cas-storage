@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -236,7 +238,7 @@ func TestReplicationRemoteFailures(t *testing.T) {
 			want string
 		}{
 			{"503", func(r remoteTarget) { r.server.fail(flaky503, 0) }, "503"},
-			{"connection cut", func(r remoteTarget) { r.server.fail(flakyReset, 0) }, "EOF|connection reset"},
+			{"connection cut", func(r remoteTarget) { r.server.fail(flakyReset, 0) }, "EOF|connection reset|broken pipe"},
 			{"down", func(r remoteTarget) { r.server.stop() }, "connection refused"},
 		} {
 			t.Run(kind+"/"+mode.name, func(t *testing.T) {
@@ -559,4 +561,103 @@ func TestReplicationCASRefusals(t *testing.T) {
 	s2 := replStore(t, []BackendSpec{{Name: "remote", Type: "cas", Backend: wrongKey}}, Replicator{Name: "offsite", Target: "remote"})
 	testObjects(t, s2, 1)
 	failing(t, s2, "offsite", "401", 4) // the inline one is copied too
+}
+
+// A read of an object whose backend does not answer is 503 with
+// Retry-After, not 500; a backend that answers stays as it was.
+func TestReadUnavailableBackend(t *testing.T) {
+	for _, kind := range []string{"s3", "cas"} {
+		t.Run(kind, func(t *testing.T) {
+			target := s3Target(t, "remote")
+			if kind == "cas" {
+				target = casTarget(t, "remote")
+			}
+			s, err := Open(filepath.Join(t.TempDir(), "ns"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = s.Close() })
+			s.InlineMaxSize = 0
+			if err := s.SetBackends([]BackendSpec{target.spec}, "remote", nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			h, _, _, err := s.Put(strings.NewReader("on the remote backend"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			srv := Handler(testAuth(s), slog.New(slog.DiscardHandler), false)
+			get := func() *http.Response {
+				req, _ := http.NewRequestWithContext(context.Background(), http.MethodGet, "/objects/"+h, nil)
+				req.Header.Set("X-API-Key", testKey)
+				w := httptest.NewRecorder()
+				srv.ServeHTTP(w, req)
+				return w.Result()
+			}
+			for _, fail := range []struct {
+				name string
+				set  func()
+				want int
+			}{
+				{"up", func() {}, http.StatusOK},
+				{"503", func() { target.server.fail(flaky503, 0) }, http.StatusServiceUnavailable},
+				{"connection cut", func() { target.server.fail(flakyReset, 0) }, http.StatusServiceUnavailable},
+				{"down", target.server.stop, http.StatusServiceUnavailable},
+			} {
+				fail.set()
+				resp := get()
+				if resp.StatusCode != fail.want {
+					t.Fatalf("%s: GET = %d, want %d", fail.name, resp.StatusCode, fail.want)
+				}
+				if ra := resp.Header.Get("Retry-After"); fail.want == http.StatusServiceUnavailable && ra != "30" {
+					t.Fatalf("%s: Retry-After %q", fail.name, ra)
+				}
+			}
+			target.server.fail(flakyUp, 0)
+			target.server.start()
+			if resp := get(); resp.StatusCode != http.StatusOK {
+				t.Fatalf("back up: GET = %d", resp.StatusCode)
+			}
+			// Gone from the backend that answers: not a backend failure.
+			s.dropBlob(s.locOf("remote"), Blob{Hash: h})
+			if resp := get(); resp.StatusCode != http.StatusInternalServerError {
+				t.Fatalf("blob missing: GET = %d", resp.StatusCode)
+			}
+		})
+	}
+}
+
+// Missing from its backend, with its copy on a backend that does not answer:
+// 503, as it can be read once that backend is back.
+func TestReadCopyUnavailable(t *testing.T) {
+	target := casTarget(t, "remote")
+	s := replStore(t, []BackendSpec{target.spec}, Replicator{Name: "offsite", Target: "remote"})
+	s.InlineMaxSize = 0
+	h, _, _, err := s.Put(strings.NewReader("kept on remote too"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := replicateAll(t, s, "offsite"); err != nil {
+		t.Fatal(err)
+	}
+	rec := recordOf(t, s, h)
+	s.dropBlob(rec.loc, Blob{Hash: h, Gzip: rec.gzip})
+	target.server.stop()
+	if _, _, err := s.Open(h); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("Open = %v, want ErrUnavailable", err)
+	}
+	target.server.start()
+	if !bytes.Equal(content(t, s, h), []byte("kept on remote too")) {
+		t.Fatal("read from the copy once the backend is back")
+	}
+}
+
+func TestUnavailableIf(t *testing.T) {
+	base := errors.New("x")
+	for status, want := range map[int]bool{400: false, 401: false, 403: false, 404: false, 413: false,
+		429: true, 500: true, 502: true, 503: true, 504: true} {
+		err := unavailableIf(status, base)
+		if errors.Is(err, ErrUnavailable) != want || !errors.Is(err, base) || err.Error() != "x" {
+			t.Errorf("%d: %v (unavailable %v)", status, err, errors.Is(err, ErrUnavailable))
+		}
+	}
 }

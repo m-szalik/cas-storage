@@ -33,7 +33,7 @@ Helm chart are documented here. The format follows
 - Each replicator has a persistent queue (bucket `pending`) and its own
   worker; `/status` and `cascli status` always list it as a task
   `replicator` with its state (`in_sync`, `working`, `failing` with since
-  when, why and next retry), pending objects, lag and work done. Metrics
+  when, why and next retry: after 10 s, doubling up to 5 minutes), pending objects, lag and work done. Metrics
   `cas_replicator_*` per replicator, a REPLICATOR table in `cascli metrics`.
 - `/status` and `cascli status`: mirror copies, objects on a fallback, a
   backend's fallback and whether it is unavailable; list entries carry
@@ -42,6 +42,9 @@ Helm chart are documented here. The format follows
 
 ### Changed
 
+- `GET` and `HEAD /objects/{hash}` answer `503` with `Retry-After: 30`
+  (instead of `500`) while the `s3` or `cas` backend holding the object, and
+  every copy of it, does not answer (network, timeout, `429`, `5xx`).
 - `cas_backend_objects` counts mirror copies too.
 - Downgrade: a record without mirror copies keeps the 0.5.0 format, so an
   older version opens a database without copies (it ignores the fallback

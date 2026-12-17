@@ -65,13 +65,13 @@ func TestReplicatorTargetDown(t *testing.T) {
 		t.Fatalf("failing replicator = %+v %+v", k, r)
 	}
 	since := *r.FailingSince
-	if since.Before(start.Add(-time.Second)) || r.RetryAt.Sub(since) != MovePauseRetry {
+	if since.Before(start.Add(-time.Second)) || r.RetryAt.Sub(since) != ReplicateRetryMin {
 		t.Fatalf("failing since %v, retry at %v", since, r.RetryAt)
 	}
-	// Failing again keeps when it started.
+	// Failing again keeps when it started and waits twice as long.
 	time.Sleep(10 * time.Millisecond)
 	_ = replicateAll(t, s, "offsite")
-	if r := replicatorTask(t, s, "offsite").Replication; !r.FailingSince.Equal(since) || !r.RetryAt.After(since.Add(MovePauseRetry)) {
+	if r := replicatorTask(t, s, "offsite").Replication; !r.FailingSince.Equal(since) || !r.RetryAt.After(since.Add(2*ReplicateRetryMin)) {
 		t.Fatalf("second failure: since %v (was %v), retry at %v", r.FailingSince, since, r.RetryAt)
 	}
 
@@ -103,9 +103,31 @@ func TestReplicatorTargetDown(t *testing.T) {
 			t.Fatalf("copy of %s on s3: %v", h, err)
 		}
 	}
+
+	// A success starts the waits over.
+	f.failPut = true
+	putLabelled(t, s, "third", nil)
+	_ = replicateAll(t, s, "offsite")
+	if r := replicatorTask(t, s, "offsite").Replication; r.RetryAt.Sub(*r.FailingSince) != ReplicateRetryMin {
+		t.Fatalf("failing after a success: since %v, retry at %v", r.FailingSince, r.RetryAt)
+	}
 }
 
-// The worker retries a failing target after MovePauseRetry by itself.
+// Each failure in a row doubles the wait, up to MovePauseRetry.
+func TestReplicatorRetryDelay(t *testing.T) {
+	want := []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second,
+		160 * time.Second, 5 * time.Minute, 5 * time.Minute}
+	for i, w := range want {
+		if d := retryDelay(i + 1); d != w {
+			t.Errorf("after %d failures: %v, want %v", i+1, d, w)
+		}
+	}
+	if d := retryDelay(1000); d != MovePauseRetry {
+		t.Errorf("after 1000 failures: %v", d)
+	}
+}
+
+// The worker retries a failing target by itself.
 func TestReplicatorRetries(t *testing.T) {
 	old := MovePauseRetry
 	MovePauseRetry = 50 * time.Millisecond

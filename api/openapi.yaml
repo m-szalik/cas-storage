@@ -248,6 +248,8 @@ paths:
           description: The range cannot be satisfied.
         "500":
           $ref: "#/components/responses/InternalError"
+        "503":
+          $ref: "#/components/responses/BackendUnavailable"
     head:
       tags: [objects]
       operationId: headObject
@@ -270,6 +272,8 @@ paths:
           description: The key lacks `READ`.
         "404":
           description: No such object.
+        "503":
+          $ref: "#/components/responses/BackendUnavailable"
     delete:
       tags: [objects]
       operationId: deleteObject
@@ -1061,6 +1065,19 @@ components:
             type: string
     NotFound:
       description: No such object in the key's namespace.
+      content:
+        text/plain:
+          schema:
+            type: string
+    BackendUnavailable:
+      description: |
+        The backend holding the object (an `s3` or `cas` one), and every
+        copy of it, does not answer now (network, timeout, `429`, `5xx`).
+      headers:
+        Retry-After:
+          description: Seconds to wait before asking again.
+          schema:
+            type: integer
       content:
         text/plain:
           schema:
