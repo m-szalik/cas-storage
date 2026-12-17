@@ -106,7 +106,7 @@ type NamespaceStatus struct {
 	// objects counted: then only DatabaseBytes, DatabaseFreeBytes, Settings
 	// and Tasks are filled in.
 	State   string `json:"state"`
-	Objects   struct {
+	Objects struct {
 		Count       int64 `json:"count"`
 		Bytes       int64 `json:"bytes"`        // uncompressed
 		StoredBytes int64 `json:"stored_bytes"` // as stored (gzip counted compressed)
@@ -121,7 +121,7 @@ type NamespaceStatus struct {
 	// DatabaseFreeBytes of DatabaseBytes are free pages, reused by later
 	// writes (the file never shrinks; compacting it offline would).
 	DatabaseFreeBytes int64 `json:"database_free_bytes"`
-	ChangeLog     struct {
+	ChangeLog         struct {
 		Entries int64      `json:"entries"`
 		Oldest  *time.Time `json:"oldest,omitempty"`
 		Token   string     `json:"token"` // the token a full backup would answer now

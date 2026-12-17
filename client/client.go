@@ -85,7 +85,7 @@ func (c *Client) PutObject(ctx context.Context, body []byte) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("storage: put object: %s", resp.Status)
 	}
@@ -107,7 +107,7 @@ func (c *Client) GetObject(ctx context.Context, hash string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("storage: get object %s: %s", hash, resp.Status)
 	}
@@ -125,7 +125,7 @@ func (c *Client) HeadObject(ctx context.Context, hash string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	switch resp.StatusCode {
 	case http.StatusOK:
 		return true, nil
@@ -150,7 +150,7 @@ func (c *Client) DeleteObject(ctx context.Context, hash string, unusedBefore tim
 	if err != nil {
 		return 0, false, err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	switch resp.StatusCode {
 	case http.StatusOK:
 	case http.StatusNotFound:
@@ -177,7 +177,7 @@ func (c *Client) OpenObject(ctx context.Context, hash string) (io.ReadCloser, er
 		return nil, err
 	}
 	if resp.StatusCode != http.StatusOK {
-		goutils.CloseQuietly(resp.Body)
+		closeBody(resp.Body)
 		return nil, fmt.Errorf("storage: get object %s: %s", hash, resp.Status)
 	}
 	return resp.Body, nil
@@ -196,7 +196,7 @@ func (c *Client) PutStream(ctx context.Context, r io.Reader) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("storage: put object: %s", resp.Status)
 	}
@@ -218,7 +218,7 @@ func (c *Client) Labels(ctx context.Context, hash string) (map[string]string, er
 	if err != nil {
 		return nil, err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("storage: labels %s: %s", hash, resp.Status)
 	}
@@ -259,7 +259,7 @@ func (c *Client) ReplaceLabels(ctx context.Context, hash string, labels map[stri
 	if err != nil {
 		return err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("storage: replace labels on %s: %s", hash, resp.Status)
 	}
@@ -277,7 +277,7 @@ func (c *Client) label(ctx context.Context, method, hash, key string, body io.Re
 	if err != nil {
 		return err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusNoContent {
 		return fmt.Errorf("storage: %s label %s on %s: %s", strings.ToLower(method), key, hash, resp.Status)
 	}
@@ -303,7 +303,7 @@ func (c *Client) FindByLabels(ctx context.Context, sel map[string]string) ([]str
 	if err != nil {
 		return nil, err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("storage: find by labels: %s", resp.Status)
 	}
@@ -345,7 +345,7 @@ func (c *Client) ListObjects(ctx context.Context, o cas.ListOptions) (cas.ListPa
 	if err != nil {
 		return page, err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
 		return page, fmt.Errorf("storage: list objects: %s: %s", resp.Status, strings.TrimSpace(string(msg)))
@@ -388,10 +388,10 @@ func (c *Client) Backup(ctx context.Context, since string, blobs bool) (io.ReadC
 	case http.StatusOK:
 		return resp.Body, resp.Header.Get("X-Backup-Token"), nil
 	case http.StatusGone:
-		goutils.CloseQuietly(resp.Body)
+		closeBody(resp.Body)
 		return nil, "", ErrBackupExpired
 	default:
-		goutils.CloseQuietly(resp.Body)
+		closeBody(resp.Body)
 		return nil, "", fmt.Errorf("storage: backup: %s", resp.Status)
 	}
 }
@@ -419,7 +419,7 @@ func (c *Client) Restore(ctx context.Context, r io.Reader, prevToken string) (ca
 	if err != nil {
 		return res, fmt.Errorf("storage: restore: %w", err)
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		msg, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
 		return res, fmt.Errorf("storage: restore: %s: %s", resp.Status, strings.TrimSpace(string(msg)))
@@ -442,7 +442,7 @@ func (c *Client) Status(ctx context.Context) (cas.Status, error) {
 	if err != nil {
 		return st, err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return st, fmt.Errorf("storage: status: %s", resp.Status)
 	}
@@ -463,10 +463,18 @@ func (c *Client) Metrics(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode != http.StatusOK {
 		return "", fmt.Errorf("storage: metrics: %s", resp.Status)
 	}
 	b, err := io.ReadAll(resp.Body)
 	return string(b), err
+}
+
+// closeBody reads what is left of a small response body before closing it, so
+// the connection goes back to the idle pool (Go before 1.27 closes a
+// connection whose body was not read to the end).
+func closeBody(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
+	goutils.CloseQuietly(body)
 }

@@ -6,6 +6,8 @@ import (
 	"io"
 	"net/http"
 	"time"
+
+	"github.com/m-szalik/goutils"
 )
 
 // ErrUnavailable is matched (errors.Is) by a backend's failure to answer at
@@ -67,4 +69,12 @@ type Backend interface {
 	// Walk calls fn for every stored blob until fn or ctx fails. Blobs added
 	// or removed meanwhile may or may not be seen.
 	Walk(ctx context.Context, fn func(b Blob, info BlobInfo) error) error
+}
+
+// closeBody reads what is left of a small response body before closing it, so
+// the connection goes back to the idle pool (Go before 1.27 closes a
+// connection whose body was not read to the end).
+func closeBody(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 64<<10))
+	goutils.CloseQuietly(body)
 }

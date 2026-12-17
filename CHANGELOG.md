@@ -82,6 +82,10 @@ Helm chart are documented here. The format follows
   Go's default 2: concurrent requests (uploads, the mover, replicators)
   opened a new connection, with its TLS handshake, for about every third
   request.
+- The Go client (so `cascli`) and the `cas` backend read the rest of an
+  error answer (such as the `404` of a missing object) before closing it:
+  built with Go 1.25, as the released binaries and images are, they opened a
+  new connection for each such answer.
 - Container image build: the Dockerfile uses buildkit's built-in frontend
   instead of pulling `docker/dockerfile` (a `429` from `mirror.gcr.io` failed
   the 0.5.0 image build until it was re-run).

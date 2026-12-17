@@ -1,6 +1,7 @@
 package cas
 
 import (
+	"errors"
 	"fmt"
 	"log/slog"
 	"net"
@@ -95,5 +96,18 @@ func TestReplicationToCASReusesConnection(t *testing.T) {
 	t.Logf("100 copies to the remote cas: %d connections", conns.Load())
 	if n := conns.Load(); n > 3 {
 		t.Fatalf("100 copies opened %d connections", n)
+	}
+
+	// An error answer with a body (404 of a delete) keeps the connection too.
+	conns.Store(0)
+	for i := range 100 {
+		missing := fmt.Sprintf("%064x", i)
+		if err := remote.Remove(Blob{Hash: missing}); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("remove of a missing object: %v", err)
+		}
+	}
+	t.Logf("100 removes of missing objects: %d connections", conns.Load())
+	if n := conns.Load(); n > 1 {
+		t.Fatalf("100 removes of missing objects opened %d connections", n)
 	}
 }

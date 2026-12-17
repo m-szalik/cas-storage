@@ -79,7 +79,7 @@ func (c *CASBackend) do(method, path string, body io.Reader, size int64, header 
 
 // casError describes a failed answer.
 func casError(op string, resp *http.Response) error {
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode == http.StatusNotFound {
 		return ErrNotFound
 	}

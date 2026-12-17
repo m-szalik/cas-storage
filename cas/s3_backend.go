@@ -130,7 +130,7 @@ func (s *S3Backend) do(method, key string, query url.Values, body io.Reader, siz
 
 // s3Error describes a failed answer, with S3's error code when it gave one.
 func s3Error(op string, resp *http.Response) error {
-	defer goutils.CloseQuietly(resp.Body)
+	defer closeBody(resp.Body)
 	if resp.StatusCode == http.StatusNotFound {
 		return ErrNotFound
 	}
