@@ -7,6 +7,8 @@ Helm chart are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-17
+
 ### Added
 
 - `cascli restore -l key=value` (repeatable), `POST /restore?label=key=value`,
@@ -25,6 +27,7 @@ Helm chart are documented here. The format follows
   start and kept up to date, `change_log.entries` comes from the log's
   sequence, instead of reading every page of both in the catalog with each
   request (on 5 million entries: about 40 ms down to 30 µs).
+- Helm chart: `icon` is the project logo.
 
 ## [0.6.0] - 2026-12-17
 
@@ -232,7 +235,8 @@ Helm chart are documented here. The format follows
   `cas-storage` archives attached to the GitHub Release.
 - MIT license.
 
-[Unreleased]: https://github.com/m-szalik/cas-storage/compare/v0.6.0...HEAD
+[Unreleased]: https://github.com/m-szalik/cas-storage/compare/v0.7.0...HEAD
+[0.7.0]: https://github.com/m-szalik/cas-storage/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/m-szalik/cas-storage/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/m-szalik/cas-storage/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/m-szalik/cas-storage/compare/v0.4.0...v0.4.1
