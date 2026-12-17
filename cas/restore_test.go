@@ -4,8 +4,14 @@ import (
 	"archive/tar"
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log/slog"
+	"maps"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -220,5 +226,126 @@ func TestRestoreCancelledAndOneAtATime(t *testing.T) {
 	// Sent again, it completes.
 	if res, err := s.Restore(context.Background(), bytes.NewReader(data), "", true); err != nil || res.New != 1 {
 		t.Fatalf("restore again = %+v, %v", res, err)
+	}
+}
+
+func TestRestoreWithLabels(t *testing.T) {
+	ctx := context.Background()
+	src, _ := Open(t.TempDir())
+	labelled, _, _, _ := src.Put(strings.NewReader("labelled"))
+	_ = src.SetLabel(labelled, "kind", "txt")
+	_ = src.SetLabel(labelled, "source", "src")
+	plain, _, _, _ := src.Put(strings.NewReader("plain"))
+	shared, _, _, _ := src.Put(strings.NewReader("on both"))
+	full, token := backupOf(t, src, "")
+	_ = src.DeleteLabel(labelled, "kind")
+	_ = src.DeleteLabel(labelled, "source")
+	later, _, _, _ := src.Put(strings.NewReader("later"))
+	inc, _ := backupOf(t, src, token)
+
+	dst, _ := Open(t.TempDir())
+	if _, _, _, err := dst.Put(strings.NewReader("on both")); err != nil {
+		t.Fatal(err)
+	}
+	_ = dst.SetLabel(shared, "owner", "dst")
+	extra := map[string]string{"source": "import", "batch": "7"}
+	if _, err := dst.RestoreWithLabels(ctx, bytes.NewReader(full), "", true, extra); err != nil {
+		t.Fatal(err)
+	}
+	want := map[string]map[string]string{
+		labelled: {"kind": "txt", "source": "import", "batch": "7"},  // over the backup's labels
+		plain:    {"source": "import", "batch": "7"},                 // none in the backup
+		shared:   {"owner": "dst", "source": "import", "batch": "7"}, // kept those it had
+	}
+	for hash, w := range want {
+		if m, _ := dst.Labels(hash); !maps.Equal(m, w) {
+			t.Fatalf("labels of %s = %v, want %v", hash, m, w)
+		}
+	}
+	if got, _ := dst.FindByLabels(map[string]string{"batch": "7"}); len(got) != 3 {
+		t.Fatalf("found by the added label: %v", got)
+	}
+	// All labels removed ({} in the backup): only the added ones.
+	if _, err := dst.RestoreWithLabels(ctx, bytes.NewReader(inc), token, true, map[string]string{"batch": "8"}); err != nil {
+		t.Fatal(err)
+	}
+	for hash, w := range map[string]map[string]string{labelled: {"batch": "8"}, later: {"batch": "8"}} {
+		if m, _ := dst.Labels(hash); !maps.Equal(m, w) {
+			t.Fatalf("labels of %s = %v, want %v", hash, m, w)
+		}
+	}
+}
+
+func TestRestoreWithLabelsTooMany(t *testing.T) {
+	ctx := context.Background()
+	extra := map[string]string{"a": "1", "b": "2"}
+	many := map[string]string{}
+	for i := range maxLabels - 1 {
+		many[fmt.Sprintf("k%d", i)] = "v"
+	}
+	body := "too many"
+	hash := sha256Hex(body)
+	labels, _ := json.Marshal(many)
+
+	// Too many with the labels of the backup: refused while read, nothing stored.
+	s, _ := Open(t.TempDir())
+	tarball := archive(`manifest.json`, `{"format":1,"kind":"full"}`, "objects/"+hash, body, "labels/"+hash+".json", string(labels))
+	if _, err := s.RestoreWithLabels(ctx, bytes.NewReader(tarball), "", false, extra); !errors.Is(err, ErrBadArchive) {
+		t.Fatalf("restore = %v, want ErrBadArchive", err)
+	}
+	if s.exists(hash) {
+		t.Fatal("object stored")
+	}
+	// Too many with the labels it has on the server: refused while committed.
+	if _, _, _, err := s.Put(strings.NewReader(body)); err != nil {
+		t.Fatal(err)
+	}
+	for k, v := range many {
+		_ = s.SetLabel(hash, k, v)
+	}
+	tarball = archive(`manifest.json`, `{"format":1,"kind":"full"}`, "objects/"+hash, body)
+	if _, err := s.RestoreWithLabels(ctx, bytes.NewReader(tarball), "", false, extra); !errors.Is(err, ErrRestoreRefused) {
+		t.Fatalf("restore = %v, want ErrRestoreRefused", err)
+	}
+	if m, _ := s.Labels(hash); !maps.Equal(m, many) {
+		t.Fatalf("labels changed: %d", len(m))
+	}
+	if _, err := s.RestoreWithLabels(ctx, bytes.NewReader(tarball), "", false, map[string]string{"a": "1"}); err != nil {
+		t.Fatalf("restore with %d labels in all: %v", maxLabels, err)
+	}
+}
+
+func TestRestoreLabelParameter(t *testing.T) {
+	s, _ := Open(t.TempDir())
+	t.Cleanup(func() { _ = s.Close() })
+	srv := httptest.NewServer(Handler(testAuth(s), slog.New(slog.DiscardHandler), true))
+	t.Cleanup(srv.Close)
+	body := "object"
+	hash := sha256Hex(body)
+	tarball := archive(`manifest.json`, `{"format":1,"kind":"full"}`, "objects/"+hash, body)
+	for _, tc := range []struct {
+		query string
+		code  int
+	}{
+		{"label=nokey", http.StatusBadRequest},
+		{"label==v", http.StatusBadRequest},
+		{"label=k=", http.StatusBadRequest},
+		{"label=k=1&label=k=2", http.StatusBadRequest},
+		{"label=bad%20key=v", http.StatusBadRequest},
+		{"label=k=v&label=x=a%3Db", http.StatusOK},
+	} {
+		req, _ := http.NewRequest(http.MethodPost, srv.URL+"/restore?"+tc.query, bytes.NewReader(tarball))
+		req.Header.Set("X-API-Key", testKey)
+		resp, err := http.DefaultClient.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != tc.code {
+			t.Fatalf("%s: %d, want %d", tc.query, resp.StatusCode, tc.code)
+		}
+	}
+	if m, _ := s.Labels(hash); !maps.Equal(m, map[string]string{"k": "v", "x": "a=b"}) {
+		t.Fatalf("labels = %v", m)
 	}
 }

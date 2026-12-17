@@ -11,9 +11,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -404,11 +406,23 @@ func (c *Client) Backup(ctx context.Context, since string, blobs bool) (io.ReadC
 // the token of the backup applied before, an incremental backup that does not
 // continue it is refused before anything is applied. An error means the
 // restore did not complete; applying the same backup again is safe.
-func (c *Client) Restore(ctx context.Context, r io.Reader, prevToken string) (cas.RestoreResult, error) {
+// RestoreLabels adds labels to every object of the backup.
+func (c *Client) Restore(ctx context.Context, r io.Reader, prevToken string, opts ...RestoreOption) (cas.RestoreResult, error) {
 	var res cas.RestoreResult
-	u := c.base + "/restore"
+	var o restoreOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
+	q := url.Values{}
 	if prevToken != "" {
-		u += "?prev=" + url.QueryEscape(prevToken)
+		q.Set("prev", prevToken)
+	}
+	for _, k := range slices.Sorted(maps.Keys(o.labels)) {
+		q.Add("label", k+"="+o.labels[k])
+	}
+	u := c.base + "/restore"
+	if len(q) > 0 {
+		u += "?" + q.Encode()
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u, r)
 	if err != nil {
@@ -428,6 +442,21 @@ func (c *Client) Restore(ctx context.Context, r io.Reader, prevToken string) (ca
 		return res, fmt.Errorf("storage: decode restore result: %w", err)
 	}
 	return res, nil
+}
+
+// RestoreOption changes what Restore applies.
+type RestoreOption func(*restoreOptions)
+
+type restoreOptions struct {
+	labels map[string]string
+}
+
+// RestoreLabels gives every object of the backup these labels too, over the
+// same keys of its own (those of the backup, or the ones it has when the
+// backup lists none). It needs a server of 0.7.0 or later: an older one
+// ignores it.
+func RestoreLabels(labels map[string]string) RestoreOption {
+	return func(o *restoreOptions) { o.labels = labels }
 }
 
 // Status answers the server's version and uptime and the status of the

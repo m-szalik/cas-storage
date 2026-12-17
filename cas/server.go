@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -73,11 +74,13 @@ func storeOf(r *http.Request) *Store { return accessOf(r).store }
 //	                        tar stream: full, or incremental since a token;
 //	                        X-Backup-Token answers the next since; 410 when
 //	                        the token is too old (take a full backup)
-//	POST   /restore?prev=<token>                                            RESTORE
+//	POST   /restore?prev=<token>&label=k=v                                  RESTORE
 //	                        body = a backup (tar): applies it, syncs once,
 //	                        200 {manifest,objects,new,labels,deleted};
+//	                        label (repeated) is added to every object of it;
 //	                        400 not a backup, 409 refused (chain, deletes,
-//	                        labels of an absent object, a restore running)
+//	                        labels of an absent object, too many labels, a
+//	                        restore running)
 //	GET    /status          version, uptime, the namespace's counts       STATUS
 //	GET    /metrics         Prometheus metrics of the namespace and the   STATUS
 //	                        instance (all namespaces: MetricsHandler)
@@ -329,7 +332,12 @@ func Handler(auth *Auth, log *slog.Logger, allowDelete bool) http.Handler {
 
 	handle("POST /restore", PermRestore, func(w http.ResponseWriter, r *http.Request) {
 		ns := accessOf(r).namespace
-		res, err := storeOf(r).Restore(r.Context(), r.Body, r.URL.Query().Get("prev"), allowDelete)
+		extra, err := queryLabels(r.URL.Query()["label"])
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := storeOf(r).RestoreWithLabels(r.Context(), r.Body, r.URL.Query().Get("prev"), allowDelete, extra)
 		switch {
 		case err != nil && r.Context().Err() != nil:
 			log.Warn("restore cancelled", "namespace", ns, "err", err)
@@ -526,3 +534,25 @@ func (c *countingReader) Read(p []byte) (int, error) {
 }
 
 func (c *countingReader) Close() error { return c.r.Close() }
+
+// queryLabels reads key=value labels of query parameters; none is nil.
+func queryLabels(vals []string) (map[string]string, error) {
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	m := make(map[string]string, len(vals))
+	for _, kv := range vals {
+		k, v, ok := strings.Cut(kv, "=")
+		if !ok {
+			return nil, fmt.Errorf("label %q: want key=value", kv)
+		}
+		if _, dup := m[k]; dup {
+			return nil, fmt.Errorf("label %q given twice", k)
+		}
+		m[k] = v
+	}
+	if err := CheckLabels(m); err != nil {
+		return nil, err
+	}
+	return m, nil
+}

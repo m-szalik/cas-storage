@@ -125,7 +125,7 @@ only.
 | `GET` | `/objects?label=k=v&label=k2` | `READ` | `200 {"hashes":[...]}`, sorted: objects carrying every given label (`label=k` matches any value); at least one `label` required |
 | `GET` | `/list?label=..&unused_before=..&after=<hash>&limit=1000` | `READ` | `200 {"objects":[...],"next":"<hash>"}`: a page of objects in hash order with their metadata (size, stored size, inline or file and its backend, gzip, last put, labels), all or filtered by labels and last put; pass `next` as `after` (absent on the last page); `limit` 1–10000 |
 | `GET` | `/backup?since=<token>&blobs=false` | `BACKUP` | tar stream of the namespace: full, or incremental since the token of an earlier backup (see [Backup](#backup)); `X-Backup-Token` is the next `since`; `410` for a token too old |
-| `POST` | `/restore?prev=<token>` | `RESTORE` | applies a backup (the tar body, no size limit) to the namespace, syncing once (see [Backup](#backup)); `200 {"manifest","objects","new","labels","deleted"}` when durable; `400` not a valid backup, `409` refused (a chain not following `prev`, deletions on a server not allowing them, labels of an absent object, a restore running); `503` as `PUT /objects` |
+| `POST` | `/restore?prev=<token>&label=k=v` | `RESTORE` | applies a backup (the tar body, no size limit) to the namespace, syncing once, `label` (repeatable) added to every object (see [Backup](#backup)); `200 {"manifest","objects","new","labels","deleted"}` when durable; `400` not a valid backup, `409` refused (a chain not following `prev`, deletions on a server not allowing them, labels of an absent object, too many labels with the added ones, a restore running); `503` as `PUT /objects` |
 | `GET` | `/status` | `STATUS` | JSON: version, uptime and the namespace's object counts and bytes (inline and as files), database size and free pages, change log, last orphan collection, volume, settings, tasks (background compression, orphan collection, backups and restores: running ones with their progress, and the last finished run of each) |
 | `GET` | `/metrics` | `STATUS` | Prometheus text: the namespace's and the instance-wide metrics (all namespaces without a key on `METRICS_ADDR`) |
 | `GET` | `/healthz` | none | liveness |
@@ -255,6 +255,16 @@ closing the connection, before the commits leaves nothing behind (its files
 are removed); one failing during them keeps what was committed. Either way,
 sending the backup again completes it. One restore runs at a time in a
 namespace.
+
+`label=key=value` (repeatable; `cascli restore -l key=value`,
+`client.RestoreLabels`) adds labels to every object of the backup, not to
+those of `deleted.txt`, e.g. to mark where a batch came from. They are set over
+the same keys of the object's labels: those of the backup (`{}` included), or,
+when the backup lists none for the object, the ones it has on the server. An
+object that would get more than 64 labels fails the restore: with the labels
+of the backup before anything is written (`400`), with those on the server
+during the commits (`409`; what was committed stays). Servers before 0.7.0
+ignore the parameter.
 
 `cascli backup --dir <dir>` keeps the tokens itself: each run adds the next
 backup to a chain, `<dir>/<UTC time>/0000-full.tar`, `0001-inc.tar`, ...
@@ -606,6 +616,7 @@ cascli restore full.tar inc-1.tar                          # into the key's name
 cascli backup --dir /backups/docs                          # next backup of the chain (cron)
 cascli backup --dir /backups/docs --full --keep 3          # new chain, keep 3
 cascli restore --dir /backups/docs                         # whole newest chain
+cascli restore -l source=old-dms -l batch=7 full.tar       # plus these labels on every object
 cascli pack ./docs -o seed.tar                             # backup from files (+ <file>.labels.json), no server
 cascli restore seed.tar                                    # feed the server with it
 cascli status                                              # or --json; includes running tasks

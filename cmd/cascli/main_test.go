@@ -164,6 +164,17 @@ func TestCLIBackupRestore(t *testing.T) {
 	if _, err := run(t, dst, "", "exists", gone); !errors.Is(err, errAbsent) {
 		t.Fatalf("deleted object restored: %v", err)
 	}
+	// --label adds labels to every object of the backup.
+	dst2 := testServer(t)
+	mustRun(t, dst2, "", "restore", "-l", "batch=1", "--label", "kind=restored", full)
+	for _, h := range []string{hash, gone} {
+		if got := mustRun(t, dst2, "", "labels", h); got != "batch=1\nkind=restored\n" {
+			t.Fatalf("labels of %s = %q", h, got)
+		}
+	}
+	if _, err := run(t, dst2, "", "restore", "-l", "batch", full); err == nil || !strings.Contains(err.Error(), "want key=value") {
+		t.Fatalf("restore with a bad label = %v", err)
+	}
 	// Two incrementals in a row that do not follow each other are refused.
 	if _, err := run(t, dst, "", "restore", inc, inc); err == nil {
 		t.Fatal("broken chain restored")

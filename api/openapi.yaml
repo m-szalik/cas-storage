@@ -529,6 +529,22 @@ paths:
             `since` differs is refused (`409`) before anything is applied.
           schema:
             type: string
+        - name: label
+          in: query
+          required: false
+          description: |
+            A label `key=value` added to every object of the backup (not to
+            those of `deleted.txt`); repeat it for several. It is set over the
+            same key of the object's labels: those of the backup, or, when the
+            backup lists none for it, the ones it has (none for a new object).
+            Since 0.7.0; an older server ignores it.
+          schema:
+            type: array
+            items:
+              type: string
+          style: form
+          explode: true
+          example: [source=old-dms, batch=7]
       requestBody:
         required: true
         content:
@@ -544,7 +560,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/RestoreResult"
         "400":
-          description: The body is not a valid backup (malformed tar, wrong format, content not matching its hash, invalid labels).
+          description: |
+            The body is not a valid backup (malformed tar, wrong format,
+            content not matching its hash, invalid labels, too many labels
+            with the added ones), or a `label` is invalid (not `key=value`,
+            invalid key or value, a key twice).
           content:
             text/plain:
               schema:
@@ -557,7 +577,9 @@ paths:
           description: |
             Refused: an incremental backup not following `prev`, deletions on
             a server not allowing deletes, labels of an object that is
-            neither in the backup nor stored, or another restore running.
+            neither in the backup nor stored, an object that would have too
+            many labels with the added ones and those it has (the commits
+            done so far stay), or another restore running.
           content:
             text/plain:
               schema:

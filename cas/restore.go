@@ -60,8 +60,9 @@ type restorer struct {
 	s       *Store
 	k       *task
 	entries map[string]*restoreEntry
-	order   []*restoreEntry // in the order of the backup
-	deleted []string        // deleted.txt
+	order   []*restoreEntry   // in the order of the backup
+	deleted []string          // deleted.txt
+	extra   map[string]string // labels added to every object of the backup
 	// unsynced are the blob files put on local file systems, by backend.
 	unsynced map[*storeBackend][]string
 	res      RestoreResult
@@ -80,7 +81,15 @@ type restorer struct {
 // in a few large commits. A restore that fails or is cancelled (ctx) before
 // those commits leaves nothing behind; one failing in between keeps what was
 // committed. One restore runs at a time.
-func (s *Store) Restore(ctx context.Context, r io.Reader, prev string, allowDelete bool) (res RestoreResult, err error) {
+func (s *Store) Restore(ctx context.Context, r io.Reader, prev string, allowDelete bool) (RestoreResult, error) {
+	return s.RestoreWithLabels(ctx, r, prev, allowDelete, nil)
+}
+
+// RestoreWithLabels is Restore that also gives every object of the backup
+// the labels extra (valid ones, see CheckLabels), over the same keys: over its
+// labels in the backup, or over those it has when the backup lists none.
+// An object that would end up with too many labels fails the restore.
+func (s *Store) RestoreWithLabels(ctx context.Context, r io.Reader, prev string, allowDelete bool, extra map[string]string) (res RestoreResult, err error) {
 	if !s.restoring.CompareAndSwap(false, true) {
 		return res, fmt.Errorf("%w: another restore is running", ErrRestoreRefused)
 	}
@@ -89,7 +98,7 @@ func (s *Store) Restore(ctx context.Context, r io.Reader, prev string, allowDele
 	s.collecting.RLock()
 	defer s.collecting.RUnlock()
 
-	rs := &restorer{s: s, entries: map[string]*restoreEntry{}, unsynced: map[*storeBackend][]string{}}
+	rs := &restorer{s: s, entries: map[string]*restoreEntry{}, unsynced: map[*storeBackend][]string{}, extra: extra}
 	rs.k = s.tasks.start("restore", "", 0)
 	defer func() {
 		rs.cleanup()
@@ -317,6 +326,12 @@ func (rs *restorer) labels(hash string, r io.Reader) error {
 	if err := CheckLabels(m); err != nil {
 		return badArchive("labels of %s: %v", hash, err)
 	}
+	if len(rs.extra) > 0 {
+		m = withLabels(m, rs.extra)
+		if err := CheckLabels(m); err != nil {
+			return badArchive("labels of %s with the added ones: %v", hash, err)
+		}
+	}
 	if e := rs.entries[hash]; (e == nil || !e.content) && !rs.s.exists(hash) {
 		return fmt.Errorf("%w: labels of %s: no such object", ErrRestoreRefused, hash)
 	}
@@ -393,6 +408,16 @@ func (rs *restorer) commitBatch(batch []*restoreEntry) error {
 	pd := pendingDelta{}
 	err := s.update(func(tx *bolt.Tx) error {
 		for _, e := range batch {
+			if e.labels == nil && len(rs.extra) > 0 {
+				// No labels in the backup: those it has, with the added ones.
+				old, err := getLabels(tx, e.hash)
+				if err != nil {
+					return err
+				}
+				if e.labels = withLabels(old, rs.extra); CheckLabels(e.labels) != nil {
+					return fmt.Errorf("%w: %s would have more than %d labels with the added ones", ErrRestoreRefused, e.hash, maxLabels)
+				}
+			}
 			cur, found, err := getRecord(tx, e.hash)
 			if err != nil {
 				return err
@@ -484,4 +509,12 @@ func (rs *restorer) cleanup() {
 			}
 		}
 	}
+}
+
+// withLabels answers m with the labels extra set over it.
+func withLabels(m, extra map[string]string) map[string]string {
+	out := make(map[string]string, len(m)+len(extra))
+	maps.Copy(out, m)
+	maps.Copy(out, extra)
+	return out
 }

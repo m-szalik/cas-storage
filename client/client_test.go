@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http/httptest"
 	"strconv"
 	"strings"
@@ -203,6 +204,18 @@ func TestBackupAndRestore(t *testing.T) {
 	}
 	if m, _ := dst.Labels(ctx, a); len(m) != 1 || m["new"] != "1" {
 		t.Fatalf("labels of a = %v", m)
+	}
+
+	// Labels added to every object, over the backup's own.
+	dst2 := New(newServer(t).URL, WithAPIKey(testKey))
+	extra := map[string]string{"kind": "restored", "note": "a=b & c"}
+	if _, err := dst2.Restore(ctx, bytes.NewReader(fullData), "", RestoreLabels(extra)); err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range []string{a, b} {
+		if m, _ := dst2.Labels(ctx, h); !maps.Equal(m, extra) {
+			t.Fatalf("labels of %s = %v", h, m)
+		}
 	}
 
 	if _, _, err := src.Backup(ctx, "0123456789abcdef-0", true); err != ErrBackupExpired {

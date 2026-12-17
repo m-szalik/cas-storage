@@ -7,6 +7,14 @@ Helm chart are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `cascli restore -l key=value` (repeatable), `POST /restore?label=key=value`,
+  `client.RestoreLabels`: labels added to every object of the backup, over the
+  same keys of its own (those of the backup, or those it has when the backup
+  lists none). An older server ignores the parameter. `client.Restore` takes
+  options (`...RestoreOption`), `cas.Store.RestoreWithLabels`.
+
 ## [0.6.0] - 2026-12-17
 
 ### Added

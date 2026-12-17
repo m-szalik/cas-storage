@@ -361,6 +361,7 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 	backup.MarkFlagsMutuallyExclusive("dir", "output")
 
 	var restoreDir string
+	var restoreLabels []string
 	restore := &cobra.Command{
 		Use:   "restore <file|->... | --dir <dir>",
 		Short: "Apply backups to the key's namespace: a full one, then its incrementals in order",
@@ -369,7 +370,8 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 			"of a backup directory (see backup --dir). Each backup is sent to the server,\n" +
 			"which applies it in one go (progress: cascli status). Needs RESTORE; a backup\n" +
 			"listing deletions needs a server allowing deletes. A failed restore can be run\n" +
-			"again.",
+			"again. --label adds a label to every object of the backups, over the same key\n" +
+			"of its own (needs a server of 0.7.0 or later; an older one ignores it).",
 		Args: func(cmd *cobra.Command, args []string) error {
 			if restoreDir != "" {
 				return cobra.NoArgs(cmd, args)
@@ -377,8 +379,11 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 			return cobra.MinimumNArgs(1)(cmd, args)
 		},
 		RunE: func(cmd *cobra.Command, args []string) error {
+			extra, err := parseLabels(restoreLabels, false)
+			if err != nil {
+				return err
+			}
 			if restoreDir != "" {
-				var err error
 				if args, err = newestChainFiles(restoreDir); err != nil {
 					return err
 				}
@@ -395,7 +400,7 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 					defer goutils.CloseQuietly(f)
 					r = f
 				}
-				res, err := c.Restore(cmd.Context(), r, prev)
+				res, err := c.Restore(cmd.Context(), r, prev, client.RestoreLabels(extra))
 				if err != nil {
 					return fmt.Errorf("%s: %w", name, err)
 				}
@@ -414,6 +419,7 @@ func newRootCmd(getenv func(string) string, in io.Reader, out io.Writer) *cobra.
 		},
 	}
 	restore.Flags().StringVar(&restoreDir, "dir", "", "restore the newest chain of this backup directory")
+	restore.Flags().StringArrayVarP(&restoreLabels, "label", "l", nil, "add a label key=value to every object of the backups (repeatable)")
 
 	var statusJSON bool
 	status := &cobra.Command{
