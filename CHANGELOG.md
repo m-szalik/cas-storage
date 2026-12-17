@@ -14,6 +14,10 @@ Helm chart are documented here. The format follows
   same keys of its own (those of the backup, or those it has when the backup
   lists none). An older server ignores the parameter. `client.Restore` takes
   options (`...RestoreOption`), `cas.Store.RestoreWithLabels`.
+- `info.txt` in every backend of a namespace (its directory, its S3 prefix;
+  the local one next to `store.db`), written at each start: YAML with the
+  software, version, instance (host name), namespace, database id, backend,
+  its roles and the time, under a comment saying what the files are.
 
 ## [0.6.0] - 2026-12-17
 

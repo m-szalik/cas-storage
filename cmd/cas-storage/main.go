@@ -70,10 +70,16 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
+	host, err := os.Hostname()
+	if err != nil {
+		host = "unknown"
+	}
 	// Each namespace gets its background work once it is ready.
 	ready := func(name string, store *cas.Store) {
 		nsLog := log.With("namespace", name)
 		nsLog.Info("namespace ready")
+		// Each backend tells, in its info.txt, whose files it holds.
+		go store.WriteInfo(name, host, nsLog)
 		// After an unclean shutdown, blobs left without a catalog record are
 		// removed. The mover keeps every object on the backend its labels
 		// and size place it on.

@@ -538,6 +538,17 @@ namespaces:
    (mirror). Totals: `cas_mirror_copies`, `cas_mirror_stored_bytes`,
    `cas_fallback_objects`; `cas_backend_objects` counts the copies on a
    backend too.
+17. `info.txt`: at every start, once the namespace is ready, each backend
+   gets (over the old one) a file telling whoever finds its files what they
+   are: `<STORAGE_DIR>/<ns>/info.txt` (local, next to `store.db`),
+   `<path>/<ns>/info.txt` (`fs`), `<prefix>/<ns>/info.txt` (`s3`); a `cas`
+   backend gets none (it holds objects only). It is YAML under a comment
+   asking not to touch the files: `software`, `version`, `instance` (the
+   host name, the pod in Kubernetes), `namespace`, `database_id` (of
+   `store.db`), `backend`, `type`, `roles` (`default`, `rule <labels>`,
+   `fallback of <backend>`, `mirror of replicator <name>`, `drain`),
+   `written`. A backend it cannot write to is logged as a warning. The
+   orphan collection and the catalog ignore it, as any name not a hash.
 
 Objects stored before namespaces existed sit in `<STORAGE_DIR>/objects`; to
 keep serving them, give one namespace `path: <STORAGE_DIR>`. A namespace path
