@@ -516,8 +516,7 @@ func sortedKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-// metricsStatus is Status without the parts that walk a bucket (labelled
-// objects, change-log entries), cheap enough for every scrape.
+// metricsStatus is Status for a scrape.
 func (s *Store) metricsStatus() (NamespaceStatus, error) {
-	return s.status("", false, false)
+	return s.Status("", false)
 }

@@ -27,6 +27,7 @@ type counts struct {
 	copies, copiesStored         int64           // mirror copies
 	copiesAt                     map[uint8]Usage // mirror copies by backend
 	fallback                     int64           // objects waiting on a fallback backend
+	labelled                     int64           // objects with labels
 	orphanRun                    time.Time
 	orphansRemoved, orphansFreed int64
 }
@@ -93,8 +94,17 @@ func (c *counts) addCopy(cp blobCopy, sign int64) {
 
 // countObjects builds the counts from the catalog.
 func (s *Store) countObjects() error {
-	return s.walkRecords(context.Background(), func(_ string, r record) error {
+	if err := s.walkRecords(context.Background(), func(_ string, r record) error {
 		s.counts.add(&r, 1)
+		return nil
+	}); err != nil {
+		return err
+	}
+	return s.db.View(func(tx *bolt.Tx) error {
+		n := int64(tx.Bucket(labelsBucket).Stats().KeyN)
+		s.counts.mu.Lock()
+		s.counts.labelled = n
+		s.counts.mu.Unlock()
 		return nil
 	})
 }
@@ -183,12 +193,6 @@ type Status struct {
 // Status answers the store's status; namespace and allowDelete come from
 // the caller, which knows them.
 func (s *Store) Status(namespace string, allowDelete bool) (NamespaceStatus, error) {
-	return s.status(namespace, allowDelete, true)
-}
-
-// status is Status; without walk it leaves out what needs a walk over a
-// bucket (labelled objects, change-log entries).
-func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatus, error) {
 	var st NamespaceStatus
 	st.Namespace, st.State = namespace, "ready"
 	st.Settings = Settings{Compress: s.Compress, AllowDelete: allowDelete,
@@ -211,6 +215,7 @@ func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatu
 	st.Objects.StoredBytes = c.inlineStored + c.filesStored
 	st.Objects.Mirrors = Usage{c.copies, c.copiesStored}
 	st.Objects.Fallback = c.fallback
+	st.Objects.Labelled = c.labelled
 	if !c.orphanRun.IsZero() {
 		t := c.orphanRun
 		st.Orphans.LastRun = &t
@@ -233,10 +238,7 @@ func (s *Store) status(namespace string, allowDelete, walk bool) (NamespaceStatu
 	err := s.db.View(func(tx *bolt.Tx) error {
 		st.DatabaseBytes = tx.Size()
 		log := tx.Bucket(logBucket)
-		if walk {
-			st.Objects.Labelled = int64(tx.Bucket(labelsBucket).Stats().KeyN)
-			st.ChangeLog.Entries = int64(log.Stats().KeyN)
-		}
+		st.ChangeLog.Entries = logLen(tx)
 		if _, v := log.Cursor().First(); v != nil {
 			if _, at, _, ok := logEntry(v); ok {
 				st.ChangeLog.Oldest = &at

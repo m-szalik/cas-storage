@@ -473,7 +473,7 @@ func (s *Store) Delete(hash string, unusedBefore time.Time) (size int64, deleted
 		if err := s.dequeueAll(tx, d, hash); err != nil {
 			return err
 		}
-		if err := putLabels(tx, hash, nil); err != nil {
+		if err := s.putLabels(tx, hash, nil); err != nil {
 			return err
 		}
 		if err := tx.Bucket(blobsBucket).Delete(hashKey(hash)); err != nil {

@@ -110,7 +110,7 @@ func (s *Store) importLabelFiles(dir string) error {
 			if json.Unmarshal(b, &m) != nil || CheckLabels(m) != nil {
 				return nil
 			}
-			return putLabels(tx, hash, m)
+			return s.putLabels(tx, hash, m)
 		})
 	})
 	if err != nil {
@@ -137,11 +137,18 @@ func getLabels(tx *bolt.Tx, hash string) (map[string]string, error) {
 }
 
 // putLabels replaces hash's labels and their index entries (none removes
-// them).
-func putLabels(tx *bolt.Tx, hash string, m map[string]string) error {
+// them), and counts the labelled objects once tx is committed.
+func (s *Store) putLabels(tx *bolt.Tx, hash string, m map[string]string) error {
 	old, err := getLabels(tx, hash)
 	if err != nil {
 		return err
+	}
+	if d := labelledDelta(len(old) > 0, len(m) > 0); d != 0 {
+		tx.OnCommit(func() {
+			s.counts.mu.Lock()
+			s.counts.labelled += d
+			s.counts.mu.Unlock()
+		})
 	}
 	idx := tx.Bucket(indexBucket)
 	for k, v := range old {
@@ -162,6 +169,18 @@ func putLabels(tx *bolt.Tx, hash string, m map[string]string) error {
 		return err
 	}
 	return tx.Bucket(labelsBucket).Put([]byte(hash), b)
+}
+
+// labelledDelta is the change of the number of labelled objects when an
+// object that had labels (or not) has them (or not).
+func labelledDelta(had, has bool) int64 {
+	switch {
+	case has && !had:
+		return 1
+	case had && !has:
+		return -1
+	}
+	return 0
 }
 
 // Labels answers the object's labels (empty when it has none).
@@ -274,7 +293,7 @@ func (s *Store) updateLabels(hash string, change func(map[string]string) bool) e
 		if err := CheckLabels(m); err != nil {
 			return err
 		}
-		if err := putLabels(tx, hash, m); err != nil {
+		if err := s.putLabels(tx, hash, m); err != nil {
 			return err
 		}
 		changed = true

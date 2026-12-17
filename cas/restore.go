@@ -469,7 +469,7 @@ func (rs *restorer) commitBatch(batch []*restoreEntry) error {
 			if maps.Equal(old, e.labels) {
 				continue
 			}
-			if err := putLabels(tx, e.hash, e.labels); err != nil {
+			if err := rs.s.putLabels(tx, e.hash, e.labels); err != nil {
 				return err
 			}
 			if err := logChange(tx, opLabels, e.hash); err != nil {

@@ -58,6 +58,18 @@ func logChange(tx *bolt.Tx, op byte, hash string) error {
 	return b.Put(seqKey(seq), v)
 }
 
+// logLen answers how many entries the change log holds: its keys are the
+// sequence numbers from the floor (trimming removes them from the start) up
+// to the bucket's sequence, without gaps (a rolled-back transaction rolls
+// back its sequence too).
+func logLen(tx *bolt.Tx) int64 {
+	var floor uint64
+	if v := tx.Bucket(metaBucket).Get(metaFloor); len(v) == 8 {
+		floor = binary.BigEndian.Uint64(v)
+	}
+	return int64(tx.Bucket(logBucket).Sequence() - floor)
+}
+
 // logEntry decodes a change-log value; ok is false for a malformed one.
 func logEntry(v []byte) (op byte, at time.Time, hash string, ok bool) {
 	if len(v) != logEntryLen {
