@@ -113,6 +113,52 @@ func TestReplicatorTargetDown(t *testing.T) {
 	}
 }
 
+// The worker checks the labels when it copies: an object whose labels stop
+// matching while its target is down is dropped from the queue, not copied,
+// once the target is back; labelled again, it is copied.
+func TestReplicatorLabelRemovedWhileTargetDown(t *testing.T) {
+	ctx, log := context.Background(), slog.New(slog.DiscardHandler)
+	f, s3 := newFakeS3(t)
+	s := replStore(t, []BackendSpec{{Name: "s3", Type: "s3", Backend: s3}},
+		Replicator{Name: "videos", Labels: map[string]string{"kind": "video"}, Target: "s3"})
+	f.failPut = true
+	h := putLabelled(t, s, "a video", map[string]string{"kind": "video"})
+	if err := s.moveAll(ctx, log); err != nil {
+		t.Fatal(err)
+	}
+	if err := replicateAll(t, s, "videos"); err == nil {
+		t.Fatal("replication to a target that is down succeeded")
+	}
+	_ = s.DeleteLabel(h, "kind")
+	if err := s.moveAll(ctx, log); err != nil {
+		t.Fatal(err)
+	}
+	if p := replicatorTask(t, s, "videos").Replication.Pending.Count; p != 1 {
+		t.Fatalf("pending %d after the label was removed, want 1 (still queued)", p)
+	}
+
+	f.failPut = false
+	if err := replicateAll(t, s, "videos"); err != nil {
+		t.Fatal(err)
+	}
+	r := replicatorTask(t, s, "videos").Replication
+	if _, err := s3.Stat(Blob{Hash: h}); err == nil || r.Pending.Count != 0 || r.Copied.Count != 0 ||
+		r.Copies.Count != 0 || len(recordOf(t, s, h).copies) != 0 {
+		t.Fatalf("object no longer matching copied: %+v, copies %+v", r, recordOf(t, s, h).copies)
+	}
+
+	_ = s.SetLabel(h, "kind", "video")
+	if err := s.moveAll(ctx, log); err != nil {
+		t.Fatal(err)
+	}
+	if err := replicateAll(t, s, "videos"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s3.Stat(Blob{Hash: h}); err != nil {
+		t.Fatalf("object labelled again not copied: %v", err)
+	}
+}
+
 // Each failure in a row doubles the wait, up to MovePauseRetry.
 func TestReplicatorRetryDelay(t *testing.T) {
 	want := []time.Duration{10 * time.Second, 20 * time.Second, 40 * time.Second, 80 * time.Second,

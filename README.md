@@ -519,7 +519,10 @@ refuses such a config, but in Helm values it silently becomes another label
    the objects that lack a copy, and the mover removes copies no longer
    wanted. The worker takes the oldest first (through `rate_limit`); a
    target that cannot take a copy makes it `failing` and it retries 5
-   minutes later. Reads use the object's own copy, and a copy only when that
+   minutes later. It checks the object's labels when it copies, not when the
+   object was queued: an object whose labels no longer match (e.g. a label
+   removed while the target was down) leaves the queue without a copy, and
+   gets one when labelled again. Reads use the object's own copy, and a copy only when that
    fails. When a rule moves an object onto a target, the copy becomes its
    own; a backend holding copies cannot be removed from the config, like one
    holding objects.
