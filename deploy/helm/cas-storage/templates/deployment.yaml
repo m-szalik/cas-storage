@@ -81,27 +81,24 @@ spec:
             - name: backend-{{ .name }}
               mountPath: /mnt/{{ .name }}
             {{- end }}
-          # /healthz answers once the server listens; migrations run after
-          # that (namespaces answer 503 until ready, /status shows them).
+          # /healthz answers once the server listens; the databases open and
+          # migrate after that (namespaces answer 503 until ready, /status
+          # shows them).
           startupProbe:
             httpGet:
               path: /healthz
               port: http
-            periodSeconds: 10
-            failureThreshold: 90
+            {{- toYaml .Values.probes.startup | nindent 12 }}
           readinessProbe:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 2
-            periodSeconds: 5
+            {{- toYaml .Values.probes.readiness | nindent 12 }}
           livenessProbe:
             httpGet:
               path: /healthz
               port: http
-            initialDelaySeconds: 10
-            periodSeconds: 20
-            timeoutSeconds: 5
+            {{- toYaml .Values.probes.liveness | nindent 12 }}
           resources:
             {{- toYaml .Values.resources | nindent 12 }}
       volumes:

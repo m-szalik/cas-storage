@@ -68,8 +68,10 @@ type Store struct {
 	// stored form or its labels (lock striping: different objects rarely
 	// share a lock, so they do not wait for each other).
 	locks [256]sync.Mutex
-	// db holds the catalog and the labels.
-	db *bolt.DB
+	// db holds the catalog and the labels; set once, then opened is true
+	// (a deferred store opens it in prepare, while its status is read).
+	db     *bolt.DB
+	opened atomic.Bool
 	// wasClean: the last run closed the store cleanly (or the catalog was
 	// just built), so the Backend holds no orphan blobs.
 	wasClean bool
@@ -129,6 +131,19 @@ func New(root string, blobs Backend) (*Store, error) {
 // openStore opens the Store's database (refusing one of a later schema) but
 // does not prepare it: until prepare is done it is not ready to serve.
 func openStore(root string, blobs Backend) (*Store, error) {
+	s, err := newStore(root, blobs)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.openDB(root); err != nil {
+		return nil, err
+	}
+	return s, nil
+}
+
+// newStore answers the Store of root without opening its database: prepare
+// opens it (reading all of a large one can take minutes on a slow disk).
+func newStore(root string, blobs Backend) (*Store, error) {
 	s := &Store{root: root, tmpDir: filepath.Join(root, "tmp"), defaultLoc: locLocal,
 		moveQ: make(chan string, moveQueueLen),
 		backends: map[uint8]*storeBackend{locLocal: newStoreBackend(
@@ -142,9 +157,6 @@ func openStore(root string, blobs Backend) (*Store, error) {
 		for _, e := range entries {
 			_ = os.Remove(filepath.Join(s.tmpDir, e.Name()))
 		}
-	}
-	if err := s.openDB(root); err != nil {
-		return nil, err
 	}
 	return s, nil
 }

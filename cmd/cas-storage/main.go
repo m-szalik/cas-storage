@@ -50,8 +50,9 @@ func main() {
 		log.Error("load config", "err", err)
 		os.Exit(1)
 	}
-	// The databases open here (a later version's is refused); their
-	// migrations and counting run once the server listens (Prepare below).
+	// The namespaces are set up here; their databases open (a later
+	// version's is refused), migrate and get counted once the server listens
+	// (Prepare below).
 	auth, err := cfg.OpenDeferred(root, compress)
 	if err != nil {
 		log.Error("load config", "config", cfgPath, "err", err)
@@ -106,9 +107,9 @@ func main() {
 		}
 	}
 
-	// The namespaces get ready while the server listens: until then each
-	// answers its status (with the task "migrate") and 503 to the rest. A
-	// namespace that cannot get ready stops the server.
+	// The namespaces get ready, side by side, while the server listens: until
+	// then each answers its status (with the tasks "open" and "migrate") and
+	// 503 to the rest. A namespace that cannot get ready stops the server.
 	prepared := make(chan struct{})
 	go func() {
 		defer close(prepared)

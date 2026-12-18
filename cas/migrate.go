@@ -91,6 +91,11 @@ func (s *Store) prepare(ctx context.Context, log *slog.Logger) (err error) {
 			k.end(err)
 		}
 	}()
+	if !s.opened.Load() {
+		if err := s.open(log); err != nil {
+			return err
+		}
+	}
 	migrated, err := s.migrate(ctx, log, step)
 	if err != nil {
 		return err
@@ -111,6 +116,30 @@ func (s *Store) prepare(ctx context.Context, log *slog.Logger) (err error) {
 	if !migrated {
 		s.removePreCopies(log)
 	}
+	return nil
+}
+
+// open opens the store's database, shown as the task "open": bbolt reads
+// all of it to find its free pages, which takes long on a slow disk.
+func (s *Store) open(log *slog.Logger) error {
+	path := filepath.Join(s.root, dbFile)
+	var size int64
+	if fi, err := os.Stat(path); err == nil {
+		size = fi.Size()
+	}
+	log.Info("opening the database", "path", path, "bytes", size)
+	start := time.Now()
+	k := s.tasks.start("open", dbFile, 0)
+	k.update(func(st *TaskStatus) { st.Bytes = size })
+	err := s.openDB(s.root)
+	if fi, statErr := os.Stat(path); err == nil && statErr == nil {
+		k.update(func(st *TaskStatus) { st.Bytes = fi.Size() }) // a new one has a size now
+	}
+	k.end(err)
+	if err != nil {
+		return err
+	}
+	log.Info("database open", "dur", time.Since(start).String())
 	return nil
 }
 

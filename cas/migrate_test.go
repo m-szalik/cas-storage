@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -312,6 +313,98 @@ func TestPrepareDeferred(t *testing.T) {
 	}
 	if _, _, body := do(http.MethodGet, "/metrics"); !strings.Contains(body, `cas_namespace_ready{namespace="test"} 1`) {
 		t.Fatal("metrics: not ready")
+	}
+}
+
+// The databases open in Prepare, all namespaces at once, while the server
+// listens: meanwhile each answers its status (the task "open", the size of
+// its file) and 503 to the rest. A database of a later schema fails Prepare.
+func TestPrepareOpensDatabases(t *testing.T) {
+	dir := t.TempDir()
+	cfg := Config{Namespaces: map[string]NamespaceConfig{"a": {}, "b": {}},
+		Keys: []KeyConfig{{Key: testKey, Namespace: "a", Permissions: []Permission{PermRead, PermStatus}}}}
+	auth, err := cfg.Open(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h, _, _, _ := auth.Namespaces["a"].Put(strings.NewReader("kept"))
+	_ = auth.Close()
+
+	auth, err = cfg.OpenDeferred(dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = auth.Close() })
+	// Not opened yet: the files are free to lock, here until both opens wait.
+	var holders []*bolt.DB
+	for _, name := range []string{"a", "b"} {
+		db, err := bolt.Open(filepath.Join(auth.Namespaces[name].root, dbFile), 0o600, &bolt.Options{Timeout: time.Second})
+		if err != nil {
+			t.Fatalf("namespace %s: database opened by OpenDeferred: %v", name, err)
+		}
+		holders = append(holders, db)
+	}
+	srv := Handler(auth, slog.New(slog.DiscardHandler), false)
+	do := func(path string) (int, string) {
+		req := httptest.NewRequestWithContext(context.Background(), http.MethodGet, path, nil)
+		req.Header.Set("X-API-Key", testKey)
+		w := httptest.NewRecorder()
+		srv.ServeHTTP(w, req)
+		body, _ := io.ReadAll(w.Result().Body)
+		return w.Code, string(body)
+	}
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		if err := auth.Prepare(context.Background(), slog.New(slog.DiscardHandler), nil); err != nil {
+			t.Error(err)
+		}
+	})
+	opening := func(name string) bool {
+		k := taskOf(auth.Namespaces[name], "open")
+		return len(k) == 1 && k[0].State == "running"
+	}
+	for deadline := time.Now().Add(3 * time.Second); !opening("a") || !opening("b"); time.Sleep(time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the namespaces do not open side by side")
+		}
+	}
+	if code, _ := do("/objects/" + h); code != http.StatusServiceUnavailable {
+		t.Fatalf("GET while opening = %d", code)
+	}
+	fi, _ := os.Stat(filepath.Join(auth.Namespaces["a"].root, dbFile))
+	code, body := do("/status")
+	if code != http.StatusOK || !strings.Contains(body, `"state":"starting"`) ||
+		!strings.Contains(body, `"name":"open","state":"running","detail":"store.db"`) ||
+		!strings.Contains(body, fmt.Sprintf(`"database_bytes":%d,`, fi.Size())) {
+		t.Fatalf("status while opening = %d %s", code, body)
+	}
+	if code, body := do("/metrics"); code != http.StatusOK || !strings.Contains(body, `cas_namespace_ready{namespace="a"} 0`) {
+		t.Fatalf("metrics while opening = %d %s", code, body)
+	}
+	for _, db := range holders {
+		_ = db.Close()
+	}
+	wg.Wait()
+	if code, body := do("/objects/" + h); code != http.StatusOK || body != "kept" {
+		t.Fatalf("GET when ready = %d %q", code, body)
+	}
+	if code, body := do("/status"); code != http.StatusOK || !strings.Contains(body, `"state":"ready"`) ||
+		!strings.Contains(body, `"name":"open","state":"done"`) {
+		t.Fatalf("status when ready = %d %s", code, body)
+	}
+	_ = auth.Close()
+
+	// A later schema: OpenDeferred takes it, Prepare refuses it.
+	var ran []uint32
+	fakeMigrations(t, 1, &ran, nil)
+	setSchema(t, filepath.Join(dir, "b"), 2)
+	if auth, err = cfg.OpenDeferred(dir, false); err != nil {
+		t.Fatal(err)
+	}
+	if err := auth.Prepare(context.Background(), slog.New(slog.DiscardHandler), nil); err == nil ||
+		!strings.Contains(err.Error(), "namespace b") || !strings.Contains(err.Error(), "schema 2") {
+		t.Fatalf("Prepare of a later schema = %v", err)
 	}
 }
 

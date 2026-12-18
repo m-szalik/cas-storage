@@ -7,6 +7,18 @@ Helm chart are documented here. The format follows
 
 ## [Unreleased]
 
+### Changed
+
+- The server listens before the databases open: each namespace opens its
+  `store.db` while it starts (the task `open` in `/status`, logs `opening the
+  database` and `database open` with its duration), all namespaces side by
+  side. Opening reads all of a database, which took minutes for a large one
+  on a slow disk with no port open and no log meanwhile. A database of a
+  later version now stops the server once it listens, as a failed migration
+  does.
+- Helm chart: the timing of the probes is set in `probes` (`startup`,
+  `readiness`, `liveness`).
+
 ## [0.7.0] - 2026-12-17
 
 ### Added

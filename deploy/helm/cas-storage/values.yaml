@@ -79,6 +79,21 @@ resources:
     cpu: 50m
     memory: 64Mi
 
+# Timing of the probes of /healthz, which answers as soon as the server
+# listens (the namespaces open their databases, migrate and get counted
+# after that). Set only the fields to change, e.g. probes.startup.failureThreshold.
+probes:
+  startup:
+    periodSeconds: 10
+    failureThreshold: 90
+  readiness:
+    initialDelaySeconds: 2
+    periodSeconds: 5
+  liveness:
+    initialDelaySeconds: 10
+    periodSeconds: 20
+    timeoutSeconds: 5
+
 podAnnotations: {}
 podLabels: {}
 

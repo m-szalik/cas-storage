@@ -21,7 +21,7 @@ type TaskStatus struct {
 	Items    int64      `json:"items"`            // objects processed (backup: written, restore: read)
 	Total    int64      `json:"total,omitempty"`  // objects to process, when known
 	Affected int64      `json:"affected"`         // objects compressed, removed, moved or (restore) new
-	Bytes    int64      `json:"bytes"`            // bytes saved, freed, sent, moved or received
+	Bytes    int64      `json:"bytes"`            // bytes saved, freed, sent, moved or received; open: the database's size
 	Failed   int64      `json:"failed,omitempty"` // objects skipped after an error
 	Error    string     `json:"error,omitempty"`  // also why a task is paused or failing
 	// Replication is the state of a replicator (task replicator, always

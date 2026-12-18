@@ -181,10 +181,15 @@ catalog and labels kept under `<root>` whatever the provider.
 
 ### Start, upgrades and migrations
 
-The server listens at once. Each namespace then gets ready on its own: it is
-migrated (below) and its objects are counted. Until it is ready it answers
-`GET /status` (`"state": "starting"`, with the task `migrate` and its
-progress) and `GET /metrics` (`cas_namespace_ready` 0), and `503` with
+The server listens at once. Each namespace then gets ready on its own, all
+of them side by side: its database `store.db` is opened, migrated (below)
+and its objects are counted. Opening reads all of the database (bbolt
+rebuilds its list of free pages), which takes minutes for a large one on a
+slow disk; it is shown as the task `open`, with the logs `opening the
+database` and `database open` (its duration). Until it is ready a namespace
+answers `GET /status` (`"state": "starting"`, with the tasks `open` and
+`migrate` and their progress; `database_bytes` is the file's size while it
+opens) and `GET /metrics` (`cas_namespace_ready` 0), and `503` with
 `Retry-After: 10` to everything else. A namespace that fails to get ready
 stops the server (the error is logged); `/healthz` answers as soon as the
 server listens.
@@ -648,7 +653,7 @@ mounted at `/etc/cas-storage`; replace its placeholder keys), `helm:lint`,
 
 The Helm chart sets `fsGroupChangePolicy: OnRootMismatch` (no recursive chown
 of every object at start) and a startup probe on `/healthz`, which answers
-as soon as the server listens (migrations run after that, see
+as soon as the server listens (the databases open and migrate after that, see
 [Start, upgrades and migrations](#start-upgrades-and-migrations)).
 
 ## Helm chart
@@ -702,7 +707,8 @@ helm upgrade --install cas-storage oci://ghcr.io/m-szalik/charts/cas-storage --v
 
 A change to `config` restarts the pod (config checksum annotation); with
 `existingSecret`, restart it yourself after editing the Secret. See
-`values.yaml` for resources, scheduling and extra environment variables.
+`values.yaml` for resources, scheduling, extra environment variables and the
+timing of the probes (`probes`).
 
 ## Publishing
 

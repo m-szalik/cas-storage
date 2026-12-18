@@ -2,6 +2,8 @@ package cas
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strconv"
 	"sync"
 	"time"
@@ -197,16 +199,23 @@ func (s *Store) Status(namespace string, allowDelete bool) (NamespaceStatus, err
 	st.Namespace, st.State = namespace, "ready"
 	st.Settings = Settings{Compress: s.Compress, AllowDelete: allowDelete,
 		InlineMaxSize: s.InlineMaxSize, MaxUploadSize: s.MaxUploadSize}
-	st.DatabaseFreeBytes = int64(s.db.Stats().FreeAlloc)
 	if s.starting.Load() {
 		st.State = "starting"
+		st.Tasks = s.tasks.snapshot()
+		if !s.opened.Load() { // being opened: the file's size
+			if fi, err := os.Stat(filepath.Join(s.root, dbFile)); err == nil {
+				st.DatabaseBytes = fi.Size()
+			}
+			return st, nil
+		}
+		st.DatabaseFreeBytes = int64(s.db.Stats().FreeAlloc)
 		err := s.db.View(func(tx *bolt.Tx) error {
 			st.DatabaseBytes = tx.Size()
 			return nil
 		})
-		st.Tasks = s.tasks.snapshot()
 		return st, err
 	}
+	st.DatabaseFreeBytes = int64(s.db.Stats().FreeAlloc)
 	s.counts.mu.Lock()
 	c := &s.counts
 	st.Objects.Count, st.Objects.Bytes, st.Objects.Gzip = c.objects, c.bytes, c.gzip

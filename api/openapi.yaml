@@ -845,10 +845,12 @@ components:
               type: string
               enum: [ready, starting]
               description: |
-                `starting` while the namespace is migrated and its objects
-                counted: then only `database_bytes`, `database_free_bytes`,
-                `settings` and `tasks` (with `migrate`) are filled in, and
-                every route but `/status` and `/metrics` answers `503`.
+                `starting` while the namespace's database is opened and
+                migrated and its objects counted: then only `database_bytes`
+                (the file's size while it opens), `database_free_bytes`,
+                `settings` and `tasks` (with `open` and `migrate`) are filled
+                in, and every route but `/status` and `/metrics` answers
+                `503`.
             objects:
               type: object
               required: [count, bytes, stored_bytes, inline, files, gzip, labelled]
@@ -991,7 +993,7 @@ components:
       properties:
         name:
           type: string
-          description: compress-existing, collect-orphans, move-objects, move-inline, migrate, backup, restore or replicator.
+          description: compress-existing, collect-orphans, move-objects, move-inline, open, migrate, backup, restore or replicator.
         state:
           type: string
           enum: [running, paused, done, failed, cancelled, in_sync, working, failing]
@@ -1020,7 +1022,7 @@ components:
         bytes:
           type: integer
           format: int64
-          description: Bytes saved (compress-existing), freed (collect-orphans), moved (move-objects), sent (backup) or received (restore).
+          description: Bytes saved (compress-existing), freed (collect-orphans), moved (move-objects), sent (backup) or received (restore); the size of the database (open).
         failed:
           type: integer
           format: int64

@@ -400,7 +400,7 @@ func (c Config) OpenDeferred(storageDir string, compress bool) (*Auth, error) {
 			_ = auth.Close()
 			return nil, fmt.Errorf("namespace %s: %w", name, err)
 		}
-		s, err := openStore(root, blobs)
+		s, err := newStore(root, blobs)
 		if err != nil {
 			_ = auth.Close()
 			return nil, fmt.Errorf("namespace %s: %w", name, err)

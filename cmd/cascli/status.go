@@ -114,6 +114,8 @@ func taskLine(t cas.TaskStatus, now time.Time) string {
 		return s + replicatorLine(r, t.Error)
 	}
 	switch {
+	case t.Name == "open":
+		s += humanBytes(t.Bytes) // the database's size
 	case t.Name == "migrate":
 		// Items/Total: migrations; Affected, Bytes: objects done by the step.
 		if t.Total > 0 {
@@ -126,7 +128,7 @@ func taskLine(t cas.TaskStatus, now time.Time) string {
 		s += fmt.Sprintf("%d objects", t.Items)
 	}
 	switch t.Name {
-	case "migrate":
+	case "open", "migrate":
 	case "move-inline":
 		s += fmt.Sprintf(", %d moved inline (%s)", t.Affected, humanBytes(t.Bytes))
 	case "compress-existing":

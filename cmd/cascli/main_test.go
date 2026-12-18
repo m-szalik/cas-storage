@@ -197,7 +197,7 @@ func TestCLIStatus(t *testing.T) {
 	url := testServer(t)
 	mustRun(t, url, "status data", "put", "-")
 	out := mustRun(t, url, "", "status")
-	for _, want := range []string{"namespace   t", "objects     1 (11 B)", "  inline    1 (11 B)", "inline_max_size=16.0 KiB", "tasks       none since start"} {
+	for _, want := range []string{"namespace   t", "objects     1 (11 B)", "  inline    1 (11 B)", "inline_max_size=16.0 KiB", "tasks       open               done       ", "KiB, store.db, took 0s"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("status lacks %q:\n%s", want, out)
 		}

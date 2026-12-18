@@ -206,6 +206,7 @@ func (s *Store) openDB(root string) error {
 	// this long for company (the default, 10ms, would add to every Put).
 	db.MaxBatchDelay = time.Millisecond
 	s.db = db
+	s.opened.Store(true)
 	return nil
 }
 
