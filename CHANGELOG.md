@@ -7,6 +7,13 @@ Helm chart are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- Negation in the labels of rules and replicators: `"!key": value` matches
+  the objects without that label (no `key`, or another value), `"!key": ""`
+  those without the label `key`; a rule may have negated labels only. The key
+  has to be quoted: a config with an unquoted one (a YAML tag) is refused.
+
 ### Changed
 
 - The server listens before the databases open: each namespace opens its

@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"slices"
 	"sort"
+	"strings"
 	"sync/atomic"
 	"time"
 
@@ -45,7 +46,8 @@ type BackendSpec struct {
 }
 
 // Rule places the objects carrying every label of Labels (an empty value
-// matches any value) on the backend Backend.
+// matches any value; a key beginning with ! negates, see matchLabels) on the
+// backend Backend.
 type Rule struct {
 	Labels  map[string]string
 	Backend string
@@ -207,10 +209,8 @@ func (s *Store) SetBackends(specs []BackendSpec, defaultName string, rules []Rul
 		if len(r.Labels) == 0 {
 			return fmt.Errorf("cas: rule #%d: no labels", i+1)
 		}
-		for k, v := range r.Labels {
-			if !validLabelKey(k) || (v != "" && !validLabelValue(v)) {
-				return fmt.Errorf("cas: rule #%d: invalid label %q", i+1, k)
-			}
+		if k, ok := validSelector(r.Labels); !ok {
+			return fmt.Errorf("cas: rule #%d: invalid label %q", i+1, k)
 		}
 		s.rules = append(s.rules, rule{labels: r.Labels, loc: b.loc})
 	}
@@ -250,16 +250,30 @@ func (s *Store) placement(size int64, labels map[string]string) (primary uint8, 
 	return primary, mirrors
 }
 
-// matchLabels reports whether labels carry every selector (an empty value
-// matches any value).
+// matchLabels reports whether labels match every entry of the selector sel:
+// k: v needs the label k with the value v (an empty value: any value);
+// !k: v needs the opposite, no label k with the value v (an empty value: no
+// label k at all).
 func matchLabels(labels, sel map[string]string) bool {
 	for k, v := range sel {
-		got, ok := labels[k]
-		if !ok || (v != "" && got != v) {
+		key, not := strings.CutPrefix(k, "!")
+		got, ok := labels[key]
+		if (ok && (v == "" || got == v)) == not {
 			return false
 		}
 	}
 	return true
+}
+
+// validSelector reports whether every entry of a selector is valid, else the
+// first invalid key.
+func validSelector(sel map[string]string) (string, bool) {
+	for k, v := range sel {
+		if !validLabelKey(strings.TrimPrefix(k, "!")) || (v != "" && !validLabelValue(v)) {
+			return k, false
+		}
+	}
+	return "", true
 }
 
 // locName names loc for status and logs.

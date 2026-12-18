@@ -115,7 +115,8 @@ type MoverConfig struct {
 }
 
 // RuleConfig places the objects carrying every given label (an empty value
-// matches any value) on a backend.
+// matches any value; a key "!k" matches the objects without the label k, or
+// with another value than the one given) on a backend.
 type RuleConfig struct {
 	Labels  map[string]string `yaml:"labels"`
 	Backend string            `yaml:"backend"`
@@ -147,8 +148,8 @@ type NamespaceConfig struct {
 }
 
 // ReplicatorConfig is a mirror replicator: the objects carrying every label
-// of Labels (an empty value matches any value; none: all) get a copy on the
-// backend Target.
+// of Labels (an empty value matches any value; "!k" negates as in RuleConfig;
+// none: all) get a copy on the backend Target.
 type ReplicatorConfig struct {
 	Name   string            `yaml:"name"`
 	Labels map[string]string `yaml:"labels"`
@@ -206,6 +207,13 @@ func ReadConfig(path string) (Config, error) {
 	if err != nil {
 		return Config{}, err
 	}
+	var doc yaml.Node
+	if err := yaml.Unmarshal(data, &doc); err != nil {
+		return Config{}, fmt.Errorf("cas: config %s: %w", path, err)
+	}
+	if err := noLocalTags(&doc); err != nil {
+		return Config{}, fmt.Errorf("cas: config %s: %w", path, err)
+	}
 	var cfg Config
 	dec := yaml.NewDecoder(bytes.NewReader(data))
 	dec.KnownFields(true)
@@ -213,6 +221,21 @@ func ReadConfig(path string) (Config, error) {
 		return Config{}, fmt.Errorf("cas: config %s: %w", path, err)
 	}
 	return cfg, nil
+}
+
+// noLocalTags refuses a YAML tag of its own (!name) anywhere in n: the
+// configuration has none, and an unquoted negated label key ({!tier: hot})
+// would be read as one, silently giving another selector ({hot: ""}).
+func noLocalTags(n *yaml.Node) error {
+	if strings.HasPrefix(n.Tag, "!") && !strings.HasPrefix(n.Tag, "!!") {
+		return fmt.Errorf("line %d: %s is a YAML tag; quote a label key beginning with ! (\"!key\": value)", n.Line, n.Tag)
+	}
+	for _, c := range n.Content {
+		if err := noLocalTags(c); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // Open validates the configuration and opens one Store per namespace,
@@ -230,10 +253,10 @@ func (c Config) Open(storageDir string, compress bool) (*Auth, error) {
 	return auth, nil
 }
 
-// OpenDeferred validates the configuration and opens the database of every
-// namespace (refusing one written by a later version), quickly; the stores
-// are not ready to serve (only their status, with what is being done) until
-// Prepare has migrated and counted them.
+// OpenDeferred validates the configuration and sets up every namespace,
+// quickly, without opening its database; the stores are not ready to serve
+// (only their status, with what is being done) until Prepare has opened,
+// migrated and counted them.
 func (c Config) OpenDeferred(storageDir string, compress bool) (*Auth, error) {
 	paths := map[string]string{} // cleaned absolute path -> namespace
 	roots := map[string]string{} // namespace -> root
@@ -507,8 +530,9 @@ func within(path, dir string) bool {
 	return err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// Prepare makes every namespace ready to serve, all at once: runs the
-// migrations and conversions its database needs, counts its objects and
+// Prepare makes every namespace ready to serve, all at once: opens its
+// database (refusing one written by a later version), runs the migrations
+// and conversions it needs, counts its objects and
 // gives it its backends. ready (when not nil) is called for each namespace
 // as it becomes ready. It answers once all are done, with the errors of
 // those that failed.

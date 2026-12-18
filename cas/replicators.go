@@ -34,8 +34,9 @@ import (
 // worker keeps the entry when it changed while being worked on.
 
 // Replicator configures a mirror replicator: the objects carrying every label
-// of Labels (an empty value matches any value; none: all objects) get a copy
-// on the backend Target.
+// of Labels (an empty value matches any value; a key beginning with !
+// negates, see matchLabels; none: all objects) get a copy on the backend
+// Target.
 type Replicator struct {
 	Name   string
 	Labels map[string]string
@@ -152,10 +153,8 @@ func (s *Store) setReplicators(specs []Replicator, byName map[string]*storeBacke
 		case b.Drain:
 			return fmt.Errorf("cas: replicator %s: target %q is drained", sp.Name, sp.Target)
 		}
-		for k, v := range sp.Labels {
-			if !validLabelKey(k) || (v != "" && !validLabelValue(v)) {
-				return fmt.Errorf("cas: replicator %s: invalid label %q", sp.Name, k)
-			}
+		if k, ok := validSelector(sp.Labels); !ok {
+			return fmt.Errorf("cas: replicator %s: invalid label %q", sp.Name, k)
 		}
 		list = append(list, &replicator{name: sp.Name, kind: kindMirror, labels: sp.Labels, target: b.loc})
 	}

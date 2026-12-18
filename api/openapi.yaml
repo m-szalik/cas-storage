@@ -1053,7 +1053,7 @@ components:
           type: object
           additionalProperties:
             type: string
-          description: 'mirror: the labels of the objects it copies (none: all).'
+          description: 'mirror: the labels of the objects it copies (none: all; "" any value; a key "!k": no label k with that value).'
         copies:
           $ref: "#/components/schemas/Usage"
           description: 'mirror: the copies on the target.'

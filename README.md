@@ -435,13 +435,23 @@ namespaces:
         backend: archive
       - labels: {kind: video, year: ""}   # "" = any value
         backend: archive
+      - labels: {kind: image, "!keep": ""}  # "!" = not: no label keep
+        backend: cold
     replicators:            # extra copies; every one that matches works
       - name: offsite
-        target: remote                    # no labels: every object
+        target: remote
+        labels: {"!private": "yes"}       # all but private=yes (no labels: all)
       - name: videos
         labels: {kind: video}
         target: cold
 ```
+
+The labels of a rule or a replicator all have to match: `key: value` the
+label with that value, `key: ""` the label with any value, `"!key": value`
+no such label (none `key`, or another value), `"!key": ""` no label `key`.
+Quote a key beginning with `!`: unquoted, YAML reads it as a tag. The server
+refuses such a config, but in Helm values it silently becomes another label
+(`{!tier: hot}` gives `{hot: null}`, any object labelled `hot`).
 
 1. Where an object belongs: the backend of the first rule its labels match,
    else inline (in `store.db`) when it is up to `inline_max_size`, else the
